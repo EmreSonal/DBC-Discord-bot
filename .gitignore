@@ -427,3 +427,12 @@ FodyWeavers.xsd
 *.msix
 *.msm
 *.msp
+
+# Node.js
+node_modules/
+npm-debug.log*
+
+# Local environment variables (keep the example file)
+.env
+.env.*
+!.env.example

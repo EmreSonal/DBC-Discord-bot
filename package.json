@@ -1,0 +1,19 @@
+{
+  "name": "death-by-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A minimal Discord slash-command bot.",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "deploy": "node src/deploy-commands.js",
+    "start": "node src/index.js"
+  },
+  "engines": {
+    "node": ">=24.17.0"
+  },
+  "dependencies": {
+    "discord.js": "^14.27.0",
+    "dotenv": "^17.4.2"
+  }
+}
