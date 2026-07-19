@@ -25,7 +25,7 @@ test(
       '-f',
       'lavfi',
       '-i',
-      'testsrc=size=160x120:rate=5',
+      'testsrc=size=640x120:rate=5',
       '-t',
       '1',
       '-loop',
@@ -49,14 +49,14 @@ test(
     });
     const result = await service.caption(
       { url: 'https://cdn.discordapp.com/attachments/1/2/source.gif', type: 'gif' },
-      '100% real %{pts}',
+      'THIS IS A MUCH LONGER FIRST LINE short',
     );
     await writeFile(output, result.buffer);
 
     assert.match(result.buffer.subarray(0, 6).toString('ascii'), /^GIF8[79]a$/);
     assert.ok(result.buffer.length <= MAX_MEDIA_BYTES);
     const media = await probeMedia(output, paths.ffprobe);
-    assert.equal(media.width, 160);
+    assert.equal(media.width, 640);
     assert.ok(media.height > 120);
 
     const frames = await runProcess(paths.ffprobe, [
@@ -72,5 +72,51 @@ test(
       output,
     ]);
     assert.ok(Number(frames.stdout.trim()) > 1);
+
+    const frame = join(directory, 'frame.pgm');
+    await runProcess(paths.ffmpeg, [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-y',
+      '-i',
+      output,
+      '-frames:v',
+      '1',
+      '-pix_fmt',
+      'gray',
+      frame,
+    ]);
+    const pgm = await readFile(frame);
+    const header = pgm.subarray(0, 128).toString('ascii').match(/^P5\s+(\d+)\s+(\d+)\s+255\s/);
+    assert.ok(header);
+    const pixels = pgm.subarray(header[0].length);
+    const panelHeight = media.height - 120;
+    const rows = [];
+
+    for (let y = 0; y < panelHeight; y += 1) {
+      const dark = [];
+      for (let x = 0; x < media.width; x += 1) {
+        if (pixels[y * media.width + x] < 128) dark.push(x);
+      }
+      if (dark.length) rows.push({ y, min: dark[0], max: dark.at(-1) });
+    }
+
+    const lines = [];
+    for (const row of rows) {
+      const line = lines.at(-1);
+      if (!line || row.y > line.bottom + 2) {
+        lines.push({ top: row.y, bottom: row.y, min: row.min, max: row.max });
+      } else {
+        line.bottom = row.y;
+        line.min = Math.min(line.min, row.min);
+        line.max = Math.max(line.max, row.max);
+      }
+    }
+
+    assert.equal(lines.length, 2);
+    for (const line of lines) {
+      assert.ok(Math.abs((line.min + line.max) / 2 - media.width / 2) <= 12);
+    }
   },
 );

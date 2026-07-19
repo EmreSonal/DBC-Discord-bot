@@ -16,6 +16,8 @@ Put the bot token in `.env`. In the Discord Developer Portal, enable Message
 Content Intent. Invite the bot with View Channels, Send Messages, Attach Files,
 Read Message History, Connect, and Speak permissions.
 
+[Invite death-by-bot](https://discord.com/oauth2/authorize?client_id=1528389493340635166&scope=bot%20applications.commands&permissions=3247104)
+
 ```powershell
 npm.cmd run deploy
 npm.cmd start
@@ -23,10 +25,18 @@ npm.cmd start
 
 ## Commands
 
-- `/play query:<URL or search> [source]`
-- `/queue`, `/skip`, `/stop`, `/leave`
-- `/caption text:<caption> gif:<attachment>`
-- Reply to a GIF with `!caption <text>`
+Every command has a slash and text form. The text prefix defaults to `!` and is
+stored per server in `.data/prefixes.json`.
+
+- `/play`, `!play <youtube|soundcloud> <query>`
+- `/search`, `!search <youtube|soundcloud> <query>`
+- `/queue`, `/skip`, `/stop`, `/leave` and their `!` forms
+- `/caption`, or `!caption <text>` with a GIF attachment/reply
+- `/prefix`, `/ping`, `/help` and their `!` forms
+
+`/search` and `!search` return five results for the requester to choose from.
+`/prefix` and `!prefix` require Administrator permission. `/help` and `!help`
+DM the full command list.
 
 YouTube audio is downloaded lazily into a 10-file runtime cache. SoundCloud is
 streamed without a disk cache. Public tracks and playlists are supported; each

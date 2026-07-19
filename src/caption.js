@@ -301,7 +301,7 @@ export function buildCaptionFilter(lines, captionFile, fontFile, width, fps) {
   const draw =
     `drawtext=fontfile='${filterPath(fontFile)}':textfile='${filterPath(captionFile)}'` +
     `:expansion=none:fontcolor=black:fontsize=${fontSize}:line_spacing=${lineSpacing}` +
-    `:x=(w-text_w)/2:y=(${panel}-text_h)/2`;
+    `:box=1:boxcolor=white:boxw=${width}:boxh=${panel}:text_align=C+M:x=0:y=0`;
   return (
     `[0:v]fps=${fps},scale=${width}:-2:flags=lanczos,` +
     `pad=iw:ih+${panel}:0:${panel}:color=white,${draw},split[v0][v1];` +

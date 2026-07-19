@@ -5,9 +5,11 @@ import test from 'node:test';
 import {
   MusicError,
   MusicManager,
+  playbackFailureReason,
   querySource,
   resolveSoundCloudStream,
   resolveTracks,
+  searchTracks,
   sameVoiceChannel,
 } from '../src/music.js';
 
@@ -156,6 +158,38 @@ test('resolves and filters public non-live playlist tracks', async () => {
   assert(tracks.every(({ duration }) => duration <= 7_200));
 });
 
+test('searches the top five results from the selected provider', async () => {
+  const calls = [];
+  const run = async (_command, args) => {
+    calls.push(args);
+    const source = args.at(-1).startsWith('scsearch') ? 'soundcloud' : 'youtube';
+    return {
+      stdout: JSON.stringify({
+        entries: Array.from({ length: 7 }, (_, index) =>
+          metadata(`${source}-${index}`, source),
+        ),
+      }),
+    };
+  };
+
+  const youtube = await searchTracks('test song', { source: 'youtube', run });
+  const soundcloud = await searchTracks('test song', { source: 'soundcloud', run });
+
+  assert.equal(calls[0].at(-1), 'ytsearch5:test song');
+  assert.equal(calls[1].at(-1), 'scsearch5:test song');
+  assert.equal(calls[0][calls[0].indexOf('--playlist-end') + 1], '5');
+  assert.equal(youtube.length, 5);
+  assert.equal(soundcloud.length, 5);
+  assert(youtube.every(({ source }) => source === 'youtube'));
+  assert(soundcloud.every(({ source }) => source === 'soundcloud'));
+  await assert.rejects(searchTracks('https://youtube.com/watch?v=x'), {
+    code: 'INVALID_QUERY',
+  });
+  await assert.rejects(searchTracks('song', { source: 'other' }), {
+    code: 'UNSUPPORTED_SOURCE',
+  });
+});
+
 test('rejects an invalid direct track and malformed metadata', async () => {
   await assert.rejects(
     resolveTracks('https://youtube.com/watch?v=live', {
@@ -168,6 +202,66 @@ test('rejects an invalid direct track and malformed metadata', async () => {
   await assert.rejects(
     resolveTracks('search', { run: async () => ({ stdout: '{' }) }),
     { code: 'RESOLVE_FAILED' },
+  );
+});
+
+test('classifies provider failures without exposing provider output', async () => {
+  const cases = [
+    ['Sign in to confirm your age', 'age-restricted media requires sign-in'],
+    ['HTTP Error 429: Too Many Requests', 'the provider rate limit was reached'],
+    ['HTTP Error 403: Forbidden', 'the provider denied access (HTTP 403)'],
+    ['This video is private', 'the media is private'],
+    ['Removed due to a copyright claim', 'the media is unavailable due to copyright restrictions'],
+    [
+      'The uploader has not made this video available in your country',
+      'the media is blocked in this region',
+    ],
+    ['Sign in to confirm you are not a bot', 'the provider requires sign-in or bot verification'],
+    ['Process timed out.', 'the provider timed out'],
+    ['socket closed', 'the provider could not deliver the audio'],
+  ];
+
+  for (const [message, reason] of cases) {
+    assert.equal(playbackFailureReason(new Error(message)), reason);
+  }
+
+  await assert.rejects(
+    resolveTracks('song', {
+      run: async () => {
+        throw new Error(
+          'HTTP Error 429 at https://signed.example/audio?token=secret Authorization: secret',
+        );
+      },
+    }),
+    (error) =>
+      error.code === 'RATE_LIMITED' &&
+      error.message.includes('rate limit') &&
+      !error.message.includes('signed.example') &&
+      !error.message.includes('Authorization'),
+  );
+});
+
+test('uses yt-dlp stderr reasons after a successful empty response', async () => {
+  await assert.rejects(
+    resolveTracks('song', {
+      run: async () => ({
+        stdout: '',
+        stderr: 'ERROR: Sign in to confirm your age at https://signed.example?token=secret',
+      }),
+    }),
+    (error) =>
+      error.code === 'AGE_RESTRICTED' &&
+      error.message.includes('age-restricted') &&
+      !error.message.includes('signed.example'),
+  );
+  await assert.rejects(
+    searchTracks('song', {
+      run: async () => ({
+        stdout: JSON.stringify({ entries: [null] }),
+        stderr: 'ERROR: HTTP Error 429: Too Many Requests',
+      }),
+    }),
+    { code: 'RATE_LIMITED' },
   );
 });
 
@@ -188,6 +282,52 @@ test('resolves fresh SoundCloud stream headers safely', async () => {
     url: 'https://media.soundcloud.com/stream',
     headers: 'User-Agent: bot',
   });
+});
+
+test('reports sanitized playback failures to the text channel', async () => {
+  const voice = fakeVoice();
+  const sent = [];
+  const cache = fakeCache();
+  cache.acquire = async () => {
+    throw new Error(
+      'HTTP Error 403: Forbidden https://signed.example/audio?token=secret Authorization: secret',
+    );
+  };
+  const manager = new MusicManager({
+    cache,
+    voice,
+    resolve: async () => [{
+      ...metadata('blocked'),
+      id: 'https://signed.example/id?Authorization=secret',
+      title: '*Blocked*\nTrack',
+    }],
+  });
+  const previousError = console.error;
+  let logged = '';
+  console.error = (...args) => {
+    logged += args.join(' ');
+  };
+
+  try {
+    await manager.enqueue({
+      guild: { id: 'guild', voiceAdapterCreator: {} },
+      voiceChannel: { id: 'voice' },
+      textChannel: { send: async (message) => sent.push(message) },
+      query: 'blocked',
+    });
+    await tick();
+    await tick();
+
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].content, /HTTP 403/);
+    assert.match(sent[0].content, /\\\*Blocked\\\* Track/);
+    assert(!sent[0].content.includes('signed.example'));
+    assert(!logged.includes('signed.example'));
+    assert.deepEqual(sent[0].allowedMentions, { parse: [] });
+  } finally {
+    console.error = previousError;
+    await manager.shutdown();
+  }
 });
 
 test('plays FIFO queues and releases YouTube cache leases', async () => {
@@ -220,6 +360,109 @@ test('plays FIFO queues and releases YouTube cache leases', async () => {
   assert.equal(manager.getQueue('guild').current, null);
   await manager.shutdown();
   assert(cache.closed);
+});
+
+test('emits track lifecycle hooks in playback order', async () => {
+  const voice = fakeVoice();
+  const events = [];
+  const manager = new MusicManager({
+    cache: fakeCache(),
+    voice,
+    resolve: async (query) => [metadata(query)],
+    onTrackStart: (event) => events.push(['start', event]),
+    onTrackEnd: (event) => events.push(['end', event]),
+  });
+  const request = {
+    guild: { id: 'guild', voiceAdapterCreator: {} },
+    voiceChannel: { id: 'voice' },
+  };
+
+  await manager.enqueue({ ...request, query: 'first' });
+  await manager.enqueue({ ...request, query: 'second' });
+  await tick();
+  await tick();
+  voice.players[0].end();
+  await tick();
+  await tick();
+
+  assert.deepEqual(
+    events.map(([type, event]) => [type, event.guildId, event.track.id, event.reason]),
+    [
+      ['start', 'guild', 'first', undefined],
+      ['end', 'guild', 'first', null],
+      ['start', 'guild', 'second', undefined],
+    ],
+  );
+  await manager.shutdown();
+  await tick();
+  assert.deepEqual(
+    [
+      events.at(-1)[0],
+      events.at(-1)[1].guildId,
+      events.at(-1)[1].track.id,
+      events.at(-1)[1].reason,
+    ],
+    ['end', 'guild', 'second', null],
+  );
+});
+
+test('keeps guild lifecycle events independent', async () => {
+  const voice = fakeVoice();
+  const events = [];
+  const manager = new MusicManager({
+    cache: fakeCache(),
+    voice,
+    resolve: async (query) => [metadata(query)],
+    onTrackStart: ({ guildId, track }) => events.push(`start:${guildId}:${track.id}`),
+    onTrackEnd: ({ guildId, track }) => events.push(`end:${guildId}:${track.id}`),
+  });
+  const voiceChannel = { id: 'voice' };
+
+  await manager.enqueue({
+    guild: { id: 'one', voiceAdapterCreator: {} },
+    voiceChannel,
+    query: 'first',
+  });
+  await manager.enqueue({
+    guild: { id: 'two', voiceAdapterCreator: {} },
+    voiceChannel,
+    query: 'second',
+  });
+  await tick();
+  await tick();
+  voice.players[0].end();
+  await tick();
+  await tick();
+
+  assert.deepEqual(events, [
+    'start:one:first',
+    'start:two:second',
+    'end:one:first',
+  ]);
+  assert.equal(manager.getQueue('one').current, null);
+  assert.equal(manager.getQueue('two').current.id, 'second');
+  await manager.shutdown();
+});
+
+test('manager search uses its configured provider resolver', async () => {
+  let received;
+  const manager = new MusicManager({
+    cache: fakeCache(),
+    voice: fakeVoice(),
+    ytDlpPath: 'local-yt-dlp',
+    run: async () => {},
+    search: async (query, options) => {
+      received = { query, options };
+      return [metadata('result', 'soundcloud')];
+    },
+  });
+
+  const results = await manager.search('test song', 'soundcloud');
+  assert.equal(results[0].id, 'result');
+  assert.equal(received.query, 'test song');
+  assert.equal(received.options.source, 'soundcloud');
+  assert.equal(received.options.ytDlpPath, 'local-yt-dlp');
+  await manager.shutdown();
 });
 
 test('enforces same-channel controls and isolates guild sessions', async () => {
@@ -368,5 +611,50 @@ test('streams SoundCloud through FFmpeg without using the cache', async () => {
   assert.deepEqual(cache.acquired, []);
   voice.players[0].end();
   await tick();
+  await manager.shutdown();
+});
+
+test('reports FFmpeg failure when player Idle arrives before process close', async () => {
+  const voice = fakeVoice();
+  const errors = [];
+  const ended = [];
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    exitCode: null,
+  });
+  const manager = new MusicManager({
+    cache: fakeCache(),
+    voice,
+    resolve: async () => [metadata('song', 'soundcloud')],
+    resolveSoundCloud: async () => ({
+      url: 'https://media.soundcloud.com/stream',
+      headers: '',
+    }),
+    spawn: () => child,
+    onError: (error) => errors.push(playbackFailureReason(error)),
+    onTrackEnd: (event) => ended.push(event),
+  });
+
+  await manager.enqueue({
+    guild: { id: 'guild', voiceAdapterCreator: {} },
+    voiceChannel: { id: 'voice' },
+    query: 'song',
+  });
+  await tick();
+  voice.players[0].end();
+  await tick();
+  assert.equal(manager.getQueue('guild').current.id, 'song');
+  assert.deepEqual(errors, []);
+
+  child.stderr.write('HTTP Error 403: Forbidden at https://signed.example?token=secret');
+  child.exitCode = 1;
+  child.emit('close', 1);
+  await tick();
+  await tick();
+
+  assert.deepEqual(errors, ['the provider denied access (HTTP 403)']);
+  assert.equal(ended[0].reason, 'the provider denied access (HTTP 403)');
+  assert.equal(manager.getQueue('guild').current, null);
   await manager.shutdown();
 });
