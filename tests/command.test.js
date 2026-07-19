@@ -1,23 +1,72 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { commands } from '../src/command.js';
+import {
+  commandHelp,
+  commands,
+  formatCommandHelp,
+  parsePrefixCommand,
+} from '../src/command.js';
 
 test('registers the expected guild commands', () => {
   const data = commands.map((command) => command.toJSON());
   assert.deepEqual(
     data.map(({ name }) => name),
-    ['play', 'queue', 'skip', 'stop', 'leave', 'caption'],
+    [
+      'play',
+      'search',
+      'queue',
+      'skip',
+      'stop',
+      'leave',
+      'caption',
+      'prefix',
+      'ping',
+      'help',
+    ],
   );
   assert.ok(data.every(({ contexts }) => contexts?.includes(0)));
 });
 
-test('play and caption expose required inputs', () => {
+test('commands expose required inputs and permissions', () => {
   const data = commands.map((command) => command.toJSON());
   const play = data.find(({ name }) => name === 'play');
+  const search = data.find(({ name }) => name === 'search');
   const caption = data.find(({ name }) => name === 'caption');
+  const prefix = data.find(({ name }) => name === 'prefix');
 
   assert.equal(play.options.find(({ name }) => name === 'query').required, true);
   assert.equal(play.options.find(({ name }) => name === 'source').required, false);
+  assert.equal(search.options.find(({ name }) => name === 'query').required, true);
+  assert.equal(search.options.find(({ name }) => name === 'provider').required, true);
   assert.equal(caption.options.find(({ name }) => name === 'text').required, true);
   assert.equal(caption.options.find(({ name }) => name === 'gif').required, true);
+  assert.equal(prefix.options.find(({ name }) => name === 'prefix').required, true);
+  assert.notEqual(prefix.default_member_permissions, undefined);
+});
+
+test('prefix metadata covers every slash command', () => {
+  assert.deepEqual(
+    commandHelp.map(({ name }) => name),
+    commands.map((command) => command.name),
+  );
+});
+
+test('parses custom-prefix commands and preserves argument text', () => {
+  assert.deepEqual(parsePrefixCommand('??PLAY youtube never gonna give you up', '??'), {
+    name: 'play',
+    args: ['youtube', 'never', 'gonna', 'give', 'you', 'up'],
+    argumentText: 'youtube never gonna give you up',
+    definition: commandHelp[0],
+  });
+  assert.equal(parsePrefixCommand('!queue', '??'), null);
+  assert.equal(parsePrefixCommand('??', '??'), null);
+  assert.equal(parsePrefixCommand('??unknown', '??').definition, null);
+});
+
+test('formats slash and prefix help from shared metadata', () => {
+  const help = formatCommandHelp('$');
+  for (const { name } of commandHelp) {
+    assert.match(help, new RegExp(`/${name} · \\$${name}`));
+  }
+  assert.match(formatCommandHelp('`'), /\\`play/u);
 });

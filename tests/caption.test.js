@@ -185,6 +185,8 @@ test('filter adds a caption panel and GIF palette without embedding user text', 
   assert.match(filter, /pad=.*color=white/);
   assert.match(filter, /fontcolor=black/);
   assert.match(filter, /expansion=none/);
+  assert.match(filter, /boxw=640:boxh=\d+:text_align=C\+M:x=0:y=0/);
+  assert.doesNotMatch(filter, /text_w/);
   assert.match(filter, /palettegen/);
   assert.match(filter, /paletteuse/);
   assert.doesNotMatch(filter, /quoted: text/);

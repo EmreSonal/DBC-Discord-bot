@@ -3,6 +3,7 @@ import { runProcess, spawnProcess, stopProcess } from './process.js';
 import { YouTubeCache } from './youtube-cache.js';
 
 const PLAYLIST_LIMIT = 25;
+const SEARCH_LIMIT = 5;
 const QUEUE_LIMIT = 100;
 const MAX_DURATION = 2 * 60 * 60;
 
@@ -57,9 +58,40 @@ export async function resolveTracks(
   { source = 'youtube', ytDlpPath = 'yt-dlp', run = runProcess } = {},
 ) {
   const request = querySource(query, source);
+  return requestTracks(request, {
+    limit: PLAYLIST_LIMIT,
+    ytDlpPath,
+    run,
+  });
+}
+
+export async function searchTracks(
+  query,
+  { source = 'youtube', ytDlpPath = 'yt-dlp', run = runProcess } = {},
+) {
+  const value = query?.trim();
+  if (!value) throw new MusicError('INVALID_QUERY', 'Enter search terms.');
+  if (/^https?:\/\//i.test(value)) {
+    throw new MusicError('INVALID_QUERY', 'Search accepts terms, not a URL.');
+  }
+  if (!['youtube', 'soundcloud'].includes(source)) {
+    throw new MusicError('UNSUPPORTED_SOURCE', 'The search source is invalid.');
+  }
+
+  return requestTracks(
+    {
+      source,
+      target: `${source === 'youtube' ? 'ytsearch' : 'scsearch'}${SEARCH_LIMIT}:${value}`,
+    },
+    { limit: SEARCH_LIMIT, ytDlpPath, run },
+  );
+}
+
+async function requestTracks(request, { limit, ytDlpPath, run }) {
   let stdout;
+  let stderr = '';
   try {
-    ({ stdout } = await run(
+    ({ stdout, stderr = '' } = await run(
       ytDlpPath,
       [
         '--ignore-config',
@@ -70,28 +102,27 @@ export async function resolveTracks(
         'node',
         '--skip-download',
         '--playlist-end',
-        String(PLAYLIST_LIMIT),
+        String(limit),
         '--dump-single-json',
         '--',
         request.target,
       ],
       { timeoutMs: 60_000, maxBuffer: 4 * 1024 * 1024 },
     ));
-  } catch {
-    throw new MusicError(
-      'RESOLVE_FAILED',
-      `Could not resolve ${request.source === 'youtube' ? 'YouTube' : 'SoundCloud'} media.`,
-    );
+  } catch (error) {
+    throw providerRequestError(error, request.source, 'resolve');
   }
 
   let data;
   try {
     data = JSON.parse(stdout);
   } catch {
+    const providerError = specificProviderRequestError(stderr, request.source, 'resolve');
+    if (providerError) throw providerError;
     throw new MusicError('RESOLVE_FAILED', 'The media provider returned invalid metadata.');
   }
 
-  const entries = Array.isArray(data.entries) ? data.entries.slice(0, PLAYLIST_LIMIT) : [data];
+  const entries = Array.isArray(data.entries) ? data.entries.slice(0, limit) : [data];
   const tracks = [];
   let firstError;
 
@@ -108,6 +139,8 @@ export async function resolveTracks(
   }
 
   if (!tracks.length) {
+    const providerError = specificProviderRequestError(stderr, request.source, 'resolve');
+    if (providerError) throw providerError;
     throw firstError ?? new MusicError('NOT_FOUND', 'No playable tracks were found.');
   }
   return tracks;
@@ -136,11 +169,8 @@ export async function resolveSoundCloudStream(
       ],
       { timeoutMs: 60_000, maxBuffer: 2 * 1024 * 1024 },
     ));
-  } catch {
-    throw new MusicError(
-      'RESOLVE_FAILED',
-      'Could not refresh the SoundCloud stream.',
-    );
+  } catch (error) {
+    throw providerRequestError(error, 'soundcloud', 'refresh');
   }
 
   let data;
@@ -178,11 +208,14 @@ export class MusicManager {
     idleMs = 60_000,
     cache,
     resolve = resolveTracks,
+    search = searchTracks,
     resolveSoundCloud = resolveSoundCloudStream,
     run = runProcess,
     spawn = spawnProcess,
     voice = discordVoice,
     onError,
+    onTrackStart,
+    onTrackEnd,
   } = {}) {
     this.ytDlpPath = ytDlpPath;
     this.ffmpegPath = ffmpegPath;
@@ -191,15 +224,26 @@ export class MusicManager {
     this.spawn = spawn;
     this.voice = voice;
     this.resolve = resolve;
+    this.resolveSearch = search;
     this.resolveSoundCloud = resolveSoundCloud;
     this.cache =
       cache ?? new YouTubeCache({ ytDlpPath, ffmpegPath, run });
     this.sessions = new Map();
     this.onError = onError ?? defaultErrorReporter;
+    this.onTrackStart = onTrackStart;
+    this.onTrackEnd = onTrackEnd;
   }
 
   init() {
     return this.cache.init();
+  }
+
+  search(query, source = 'youtube') {
+    return this.resolveSearch(query, {
+      source,
+      ytDlpPath: this.ytDlpPath,
+      run: this.run,
+    });
   }
 
   async enqueue({ guild, voiceChannel, textChannel, query, source = 'youtube' }) {
@@ -324,6 +368,7 @@ export class MusicManager {
       queue: [],
       current: null,
       prepared: null,
+      started: false,
       activeToken: 0,
       idleTimer: null,
       ready: null,
@@ -334,7 +379,7 @@ export class MusicManager {
         newState.status === this.voice.AudioPlayerStatus.Idle &&
         oldState.resource?.metadata?.token
       ) {
-        this.#finish(session, oldState.resource.metadata.token);
+        this.#playerIdle(session, oldState.resource.metadata.token);
       }
     });
     player.on('error', (error) => {
@@ -410,6 +455,11 @@ export class MusicManager {
 
       session.prepared = prepared;
       session.player.play(prepared.resource);
+      session.started = true;
+      this.#notify(this.onTrackStart, {
+        guildId: session.guildId,
+        track: publicTrack(track),
+      });
     } catch (error) {
       if (session.activeToken === token) this.#finish(session, token, error);
     }
@@ -473,7 +523,14 @@ export class MusicManager {
       stopProcess(child);
       throw error;
     }
-    const prepared = { child, cancelled: false, stderr: '', resource };
+    const prepared = {
+      child,
+      cancelled: false,
+      stderr: '',
+      exitCode: child.exitCode ?? null,
+      playerIdle: false,
+      resource,
+    };
 
     child.stderr?.on('data', (chunk) => {
       if (prepared.stderr.length < 64 * 1024) {
@@ -481,18 +538,34 @@ export class MusicManager {
       }
     });
     child.once('error', (error) => {
-      if (!prepared.cancelled) this.#finish(session, token, error);
+      prepared.exitCode = -1;
+      if (!prepared.cancelled) this.#finish(session, token, error, true);
     });
     child.once('close', (code) => {
-      if (!prepared.cancelled && code !== 0) {
+      prepared.exitCode = code;
+      if (prepared.cancelled) return;
+      if (code !== 0) {
         this.#finish(
           session,
           token,
           new Error(prepared.stderr.trim() || `FFmpeg exited with code ${code}.`),
+          true,
         );
+      } else if (prepared.playerIdle) {
+        this.#finish(session, token);
       }
     });
     return prepared;
+  }
+
+  #playerIdle(session, token) {
+    if (!token || session.activeToken !== token || !session.current) return;
+    const prepared = session.prepared;
+    if (prepared?.child && prepared.exitCode === null) {
+      prepared.playerIdle = true;
+      return;
+    }
+    this.#finish(session, token);
   }
 
   #finish(session, token, error, stopPlayer = false) {
@@ -500,12 +573,21 @@ export class MusicManager {
 
     const track = session.current;
     const prepared = session.prepared;
+    const started = session.started;
     session.current = null;
     session.prepared = null;
+    session.started = false;
     session.activeToken += 1;
     if (stopPlayer) session.player.stop(true);
     void cleanupPrepared(prepared).catch(() => {});
     if (error) void this.#report(error, track);
+    if (started) {
+      this.#notify(this.onTrackEnd, {
+        guildId: session.guildId,
+        track: publicTrack(track),
+        reason: error ? playbackFailureReason(error) : null,
+      });
+    }
     queueMicrotask(() => void this.#playNext(session));
   }
 
@@ -523,12 +605,22 @@ export class MusicManager {
     clearTimeout(session.idleTimer);
     session.queue.length = 0;
     session.activeToken += 1;
+    const track = session.current;
+    const started = session.started;
     session.current = null;
+    session.started = false;
     session.player.stop(true);
     const cleanup = cleanupPrepared(session.prepared);
     session.prepared = null;
     if (session.connection.state?.status !== this.voice.VoiceConnectionStatus?.Destroyed) {
       session.connection.destroy();
+    }
+    if (started) {
+      this.#notify(this.onTrackEnd, {
+        guildId: session.guildId,
+        track: publicTrack(track),
+        reason: null,
+      });
     }
     await cleanup;
   }
@@ -540,6 +632,11 @@ export class MusicManager {
       // Reporting must not stop the queue.
     }
   }
+
+  #notify(callback, event) {
+    if (!callback) return;
+    Promise.resolve().then(() => callback(event)).catch(() => {});
+  }
 }
 
 function normalizeTrack(entry, source) {
@@ -549,8 +646,17 @@ function normalizeTrack(entry, source) {
   if (entry.is_live || ['is_live', 'is_upcoming'].includes(entry.live_status)) {
     throw new MusicError('LIVE_UNSUPPORTED', 'Live and upcoming media are not supported.');
   }
+  if (entry.availability === 'needs_auth') {
+    throw new MusicError('AUTH_REQUIRED', 'The media provider requires sign-in.');
+  }
+  if (['premium_only', 'subscriber_only'].includes(entry.availability)) {
+    throw new MusicError('SUBSCRIPTION_REQUIRED', 'The media requires a subscription.');
+  }
+  if (entry.availability === 'private') {
+    throw new MusicError('PRIVATE', 'The media is private.');
+  }
   if (entry.availability && !['public', 'unlisted'].includes(entry.availability)) {
-    throw new MusicError('UNAVAILABLE', 'Private or restricted media are not supported.');
+    throw new MusicError('UNAVAILABLE', 'The media is unavailable.');
   }
 
   const duration = Number(entry.duration);
@@ -606,9 +712,134 @@ function closeStream(stream) {
 }
 
 async function defaultErrorReporter(error, track, channel) {
-  console.error(`Playback failed (${track.source}:${track.id}):`, error);
+  const reason = playbackFailureReason(error);
+  console.error(`Playback failed (${track.source}): ${reason}`);
   await channel?.send({
-    content: `Could not play **${track.title.replaceAll('*', '')}**. Skipping it.`,
+    content: `Could not play **${safeTitle(track.title)}**: ${reason}. Skipping it.`,
     allowedMentions: { parse: [] },
   });
+}
+
+export function playbackFailureReason(error) {
+  const known = {
+    AGE_RESTRICTED: 'age-restricted media requires sign-in',
+    AUTH_REQUIRED: 'the provider requires sign-in or bot verification',
+    RATE_LIMITED: 'the provider rate limit was reached',
+    FORBIDDEN: 'the provider denied access (HTTP 403)',
+    PRIVATE: 'the media is private',
+    COPYRIGHT_RESTRICTED: 'the media is unavailable due to copyright restrictions',
+    SUBSCRIPTION_REQUIRED: 'the media requires a subscription or membership',
+    UNAVAILABLE: 'the media is unavailable or removed',
+    REGION_RESTRICTED: 'the media is blocked in this region',
+    PROVIDER_TIMEOUT: 'the provider timed out',
+  };
+  if (error instanceof MusicError && known[error.code]) return known[error.code];
+  return classifyProviderFailure(error).reason;
+}
+
+function providerRequestError(error, source, action) {
+  const failure = classifyProviderFailure(error);
+  const provider = source === 'youtube' ? 'YouTube' : 'SoundCloud';
+  return new MusicError(
+    failure.code,
+    `Could not ${action} ${provider} media: ${failure.reason}.`,
+  );
+}
+
+function specificProviderRequestError(stderr, source, action) {
+  if (!stderr?.trim()) return null;
+  const error = providerRequestError(new Error(stderr), source, action);
+  return error.code === 'RESOLVE_FAILED' ? null : error;
+}
+
+function classifyProviderFailure(error) {
+  const text = [
+    error?.message,
+    error?.stderr,
+    error?.cause?.message,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+
+  if (/age.?restrict|confirm your age|inappropriate for some users/.test(text)) {
+    return {
+      code: 'AGE_RESTRICTED',
+      reason: 'age-restricted media requires sign-in',
+    };
+  }
+  if (/too many requests|rate.?limit|http error 429|\b429\b/.test(text)) {
+    return {
+      code: 'RATE_LIMITED',
+      reason: 'the provider rate limit was reached',
+    };
+  }
+  if (
+    /not (?:made .* )?available in your country|geo.?restrict|region.?restrict|blocked in (?:your|this) (?:country|region)/.test(
+      text,
+    )
+  ) {
+    return {
+      code: 'REGION_RESTRICTED',
+      reason: 'the media is blocked in this region',
+    };
+  }
+  if (
+    /sign in|log ?in|login required|cookies? required|confirm you.?re not a bot|authentication required|\b401 unauthorized\b/.test(
+      text,
+    )
+  ) {
+    return {
+      code: 'AUTH_REQUIRED',
+      reason: 'the provider requires sign-in or bot verification',
+    };
+  }
+  if (/http error 403|\b403 forbidden\b|access forbidden|forbidden/.test(text)) {
+    return {
+      code: 'FORBIDDEN',
+      reason: 'the provider denied access (HTTP 403)',
+    };
+  }
+  if (/copyright/.test(text)) {
+    return {
+      code: 'COPYRIGHT_RESTRICTED',
+      reason: 'the media is unavailable due to copyright restrictions',
+    };
+  }
+  if (/private (?:video|track)|(?:video|track) is private/.test(text)) {
+    return {
+      code: 'PRIVATE',
+      reason: 'the media is private',
+    };
+  }
+  if (/members?.?only|premium.?only|subscription required|requires? a subscription/.test(text)) {
+    return {
+      code: 'SUBSCRIPTION_REQUIRED',
+      reason: 'the media requires a subscription or membership',
+    };
+  }
+  if (/unavailable|removed by|has been removed|account.*terminated/.test(text)) {
+    return {
+      code: 'UNAVAILABLE',
+      reason: 'the media is unavailable or removed',
+    };
+  }
+  if (/timed out|timeout/.test(text)) {
+    return {
+      code: 'PROVIDER_TIMEOUT',
+      reason: 'the provider timed out',
+    };
+  }
+  return {
+    code: 'RESOLVE_FAILED',
+    reason: 'the provider could not deliver the audio',
+  };
+}
+
+function safeTitle(title) {
+  return String(title)
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200)
+    .replace(/([\\`*_[\]~>|])/g, '\\$1');
 }

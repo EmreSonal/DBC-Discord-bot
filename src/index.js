@@ -1,18 +1,28 @@
+import { randomUUID } from 'node:crypto';
 import {
+  ActionRowBuilder,
+  ActivityType,
   Client,
   escapeMarkdown,
   Events,
   GatewayIntentBits,
   MessageFlags,
   PermissionFlagsBits,
+  StringSelectMenuBuilder,
 } from 'discord.js';
 import {
+  CaptionError,
   CaptionService,
   handleCaptionInteraction,
   handleCaptionMessage,
 } from './caption.js';
+import {
+  formatCommandHelp,
+  parsePrefixCommand,
+} from './command.js';
 import { paths, requireEnv } from './config.js';
 import { MusicError, MusicManager } from './music.js';
+import { PrefixStore } from './prefix.js';
 import { validateTools } from './process.js';
 
 const token = requireEnv('DISCORD_TOKEN');
@@ -24,9 +34,24 @@ const client = new Client({
     GatewayIntentBits.MessageContent,
   ],
 });
+const activeTracks = new Map();
+const pendingSearches = new Map();
+const prefixes = new PrefixStore();
 const music = new MusicManager({
   ytDlpPath: paths.ytDlp,
   ffmpegPath: paths.ffmpeg,
+  onTrackStart: ({ guildId, track }) => {
+    activeTracks.delete(guildId);
+    activeTracks.set(guildId, track);
+    refreshActivity();
+  },
+  onTrackEnd: ({ guildId, track }) => {
+    const current = activeTracks.get(guildId);
+    if (current?.id === track.id && current.source === track.source) {
+      activeTracks.delete(guildId);
+      refreshActivity();
+    }
+  },
 });
 const captions = new CaptionService({
   ffmpegPath: paths.ffmpeg,
@@ -36,53 +61,69 @@ const captions = new CaptionService({
 
 client.once(Events.ClientReady, (readyClient) => {
   console.log(`Ready as ${readyClient.user.tag}.`);
+  refreshActivity();
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
-  if (!interaction.isChatInputCommand()) return;
-
-  if (interaction.commandName === 'caption') {
-    if (!interaction.appPermissions?.has(PermissionFlagsBits.AttachFiles)) {
-      await respond(interaction, 'I need Attach Files permission to caption GIFs.', true);
-      return;
+  if (interaction.isStringSelectMenu()) {
+    if (interaction.customId.startsWith('music-search:')) {
+      await handleSearchSelection(interaction).catch((error) => {
+        console.error('Search interaction failed:', error);
+      });
     }
-    await handleCaptionInteraction(interaction, captions).catch((error) => {
-      console.error('Caption command failed:', error);
-    });
+    return;
+  }
+  if (!interaction.isChatInputCommand()) return;
+  await handleSlashCommand(interaction);
+});
+
+client.on(Events.MessageCreate, async (message) => {
+  if (message.author.bot || !message.guild || !message.member) return;
+
+  const prefix = prefixes.get(message.guild.id);
+  const command = parsePrefixCommand(message.content, prefix);
+  if (!command) return;
+  if (!command.definition) {
+    await message.reply({
+      content: `Unknown command. Use ${inline(prefix)}help.`,
+      allowedMentions: { repliedUser: false },
+    }).catch(() => {});
     return;
   }
 
   try {
+    await handlePrefixCommand(message, command, prefix);
+  } catch (error) {
+    logUnexpected('Prefix command failed', error);
+    await message.reply({
+      content: userError(error),
+      allowedMentions: { repliedUser: false },
+    }).catch(() => {});
+  }
+});
+
+async function handleSlashCommand(interaction) {
+  try {
     switch (interaction.commandName) {
       case 'play': {
         await interaction.deferReply();
-        const voiceChannel = interaction.member?.voice?.channel;
-        if (!voiceChannel) throw new MusicError('VOICE_REQUIRED', 'Join a voice channel first.');
-        const permissions = voiceChannel.permissionsFor(interaction.guild.members.me);
-        if (
-          !permissions?.has(PermissionFlagsBits.Connect) ||
-          !permissions.has(PermissionFlagsBits.Speak)
-        ) {
-          throw new MusicError(
-            'VOICE_PERMISSIONS',
-            'I need Connect and Speak permissions in your voice channel.',
-          );
-        }
-        const result = await music.enqueue({
-          guild: interaction.guild,
-          voiceChannel,
-          textChannel: interaction.channel,
-          query: interaction.options.getString('query', true),
-          source: interaction.options.getString('source') || 'youtube',
-        });
-        await respond(
+        const result = await enqueueFrom(
           interaction,
-          `Added ${result.added.length} track${
-            result.added.length === 1 ? '' : 's'
-          } to the queue.`,
+          interaction.options.getString('query', true),
+          interaction.options.getString('source') || 'youtube',
         );
+        await respond(interaction, addedText(result));
         break;
       }
+      case 'search':
+        await interaction.deferReply();
+        await startSearch({
+          query: interaction.options.getString('query', true),
+          source: interaction.options.getString('provider', true),
+          userId: interaction.user.id,
+          send: (payload) => interaction.editReply(payload),
+        });
+        break;
       case 'queue':
         await respond(interaction, formatQueue(music.getQueue(interaction.guildId)));
         break;
@@ -93,64 +134,284 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
       case 'stop': {
         const result = await music.stop(interaction.guildId, interaction.member);
-        await respond(
-          interaction,
-          `Stopped playback and cleared ${result.cleared} queued track${
-            result.cleared === 1 ? '' : 's'
-          }.`,
-        );
+        await respond(interaction, stoppedText(result));
         break;
       }
       case 'leave':
         await music.leave(interaction.guildId, interaction.member);
         await respond(interaction, 'Left the voice channel.');
         break;
+      case 'caption':
+        if (!interaction.appPermissions?.has(PermissionFlagsBits.AttachFiles)) {
+          throw new CommandError('I need Attach Files permission to caption GIFs.');
+        }
+        await handleCaptionInteraction(interaction, captions, {
+          onError: (error) => logUnexpected('Caption command failed', error),
+        });
+        break;
+      case 'prefix': {
+        requireAdministrator(interaction.memberPermissions);
+        const prefix = interaction.options.getString('prefix', true);
+        await setPrefix(interaction.guildId, prefix);
+        await respond(
+          interaction,
+          `Prefix changed to ${inline(prefix)}. Try ${inline(prefix)}help.`,
+          true,
+        );
+        break;
+      }
+      case 'ping':
+        await slashPing(interaction);
+        break;
+      case 'help':
+        await sendHelp(interaction.user, prefixes.get(interaction.guildId));
+        await respond(interaction, 'I sent the command list to your DMs.', true);
+        break;
     }
   } catch (error) {
-    if (!(error instanceof MusicError)) console.error('Music command failed:', error);
+    logUnexpected('Slash command failed', error);
     await respond(interaction, userError(error), true).catch(() => {});
   }
-});
-
-client.on(Events.MessageCreate, async (message) => {
-  if (message.author.bot) return;
-  await handleCaptionMessage(message, captions).catch((error) => {
-    console.error('Caption reply failed:', error);
-  });
-});
-
-let shuttingDown = false;
-async function shutdown() {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  client.destroy();
-  await music.shutdown();
 }
 
-for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.once(signal, () => {
-    shutdown().finally(() => process.exit());
+async function handlePrefixCommand(message, command, prefix) {
+  switch (command.name) {
+    case 'play': {
+      const request = providerQuery(command.argumentText);
+      const result = await enqueueFrom(message, request.query, request.source);
+      await reply(message, addedText(result));
+      break;
+    }
+    case 'search': {
+      const request = providerQuery(command.argumentText);
+      await startSearch({
+        ...request,
+        userId: message.author.id,
+        send: (payload) => message.reply(payload),
+      });
+      break;
+    }
+    case 'queue':
+      await reply(message, formatQueue(music.getQueue(message.guild.id)));
+      break;
+    case 'skip': {
+      const track = await music.skip(message.guild.id, message.member);
+      await reply(message, `Skipped **${trackName(track)}**.`);
+      break;
+    }
+    case 'stop':
+      await reply(
+        message,
+        stoppedText(await music.stop(message.guild.id, message.member)),
+      );
+      break;
+    case 'leave':
+      await music.leave(message.guild.id, message.member);
+      await reply(message, 'Left the voice channel.');
+      break;
+    case 'caption':
+      requireAttachFiles(message);
+      await handleCaptionMessage(message, captions, {
+        prefix: `${prefix}caption`,
+        onError: (error) => logUnexpected('Caption command failed', error),
+      });
+      break;
+    case 'prefix':
+      requireAdministrator(message.member.permissions);
+      await setPrefix(message.guild.id, command.argumentText);
+      await reply(
+        message,
+        `Prefix changed to ${inline(command.argumentText)}. Try ${inline(command.argumentText)}help.`,
+      );
+      break;
+    case 'ping':
+      await messagePing(message);
+      break;
+    case 'help':
+      await sendHelp(message.author, prefix);
+      await reply(message, 'I sent the command list to your DMs.');
+      break;
+  }
+}
+
+async function enqueueFrom(origin, query, source) {
+  const voiceChannel = requireVoice(origin);
+  return music.enqueue({
+    guild: origin.guild,
+    voiceChannel,
+    textChannel: origin.channel,
+    query,
+    source,
   });
 }
 
-try {
-  const versions = await validateTools(paths);
-  await music.init();
-  console.log(`Media tools: yt-dlp ${versions.ytDlp}; ${versions.ffmpeg}`);
-  await client.login(token);
-} catch (error) {
-  await shutdown().catch(() => {});
-  console.error(`Startup failed: ${error.message}`);
-  process.exitCode = 1;
+async function startSearch({ query, source, userId, send }) {
+  const results = await music.search(query, source);
+  const customId = `music-search:${randomUUID()}`;
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId(customId)
+    .setPlaceholder(`Choose a ${providerName(source)} result`)
+    .addOptions(
+      results.map((track, index) => ({
+        label: [...plainTitle(track.title)].slice(0, 100).join(''),
+        description: `${formatDuration(track.duration)} · ${providerName(track.source)}`,
+        value: String(index),
+      })),
+    );
+  const prompt = await send({
+    content: `Choose one of the top ${results.length} ${providerName(source)} results:`,
+    components: [new ActionRowBuilder().addComponents(menu)],
+    allowedMentions: { parse: [] },
+  });
+  const timeout = setTimeout(async () => {
+    if (!pendingSearches.delete(customId)) return;
+    await prompt.edit({
+      content: 'Search expired. Run the command again.',
+      components: [],
+    }).catch(() => {});
+  }, 60_000);
+  timeout.unref?.();
+  pendingSearches.set(customId, { prompt, results, timeout, userId });
+}
+
+async function handleSearchSelection(interaction) {
+  const pending = pendingSearches.get(interaction.customId);
+  if (!pending) {
+    await interaction.reply({
+      content: 'That search expired. Run it again.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+  if (interaction.user.id !== pending.userId) {
+    await interaction.reply({
+      content: 'Only the person who searched can choose this result.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  const track = pending.results[Number(interaction.values[0])];
+  pendingSearches.delete(interaction.customId);
+  clearTimeout(pending.timeout);
+  await interaction.deferUpdate();
+
+  try {
+    if (!track) throw new CommandError('That search result is invalid.');
+    const result = await enqueueFrom(interaction, track.url, track.source);
+    await interaction.editReply({
+      content: `${addedText(result)} Selected **${trackName(track)}**.`,
+      components: [],
+      allowedMentions: { parse: [] },
+    });
+  } catch (error) {
+    logUnexpected('Search selection failed', error);
+    await interaction.editReply({
+      content: userError(error),
+      components: [],
+      allowedMentions: { parse: [] },
+    }).catch(() => {});
+  }
+}
+
+function requireVoice(origin) {
+  const voiceChannel = origin.member?.voice?.channel;
+  if (!voiceChannel) {
+    throw new MusicError('VOICE_REQUIRED', 'Join a voice channel first.');
+  }
+  const me = origin.guild?.members?.me;
+  const permissions = me && voiceChannel.permissionsFor(me);
+  if (
+    !permissions?.has(PermissionFlagsBits.Connect) ||
+    !permissions.has(PermissionFlagsBits.Speak)
+  ) {
+    throw new MusicError(
+      'VOICE_PERMISSIONS',
+      'I need Connect and Speak permissions in your voice channel.',
+    );
+  }
+  return voiceChannel;
+}
+
+function requireAttachFiles(message) {
+  const me = message.guild.members.me;
+  if (!me || !message.channel.permissionsFor(me)?.has(PermissionFlagsBits.AttachFiles)) {
+    throw new CommandError('I need Attach Files permission to caption GIFs.');
+  }
+}
+
+function requireAdministrator(permissions) {
+  if (!permissions?.has(PermissionFlagsBits.Administrator)) {
+    throw new CommandError('Only a server administrator can change the prefix.');
+  }
+}
+
+async function setPrefix(guildId, prefix) {
+  try {
+    await prefixes.set(guildId, prefix);
+  } catch (error) {
+    if (error instanceof TypeError) throw new CommandError(error.message);
+    throw error;
+  }
+}
+
+function providerQuery(text) {
+  const match = text.match(/^(youtube|soundcloud)\s+([\s\S]+)$/iu);
+  if (!match) {
+    throw new CommandError('Use: <youtube|soundcloud> <query>.');
+  }
+  return { source: match[1].toLowerCase(), query: match[2].trim() };
+}
+
+async function slashPing(interaction) {
+  const started = Date.now();
+  await interaction.reply('Pinging…');
+  await interaction.editReply(
+    `Gateway: **${gatewayPing()} ms** · Round trip: **${Date.now() - started} ms**`,
+  );
+}
+
+async function messagePing(message) {
+  const started = Date.now();
+  const sent = await reply(message, 'Pinging…');
+  await sent.edit({
+    content: `Gateway: **${gatewayPing()} ms** · Round trip: **${Date.now() - started} ms**`,
+    allowedMentions: { parse: [] },
+  });
+}
+
+async function sendHelp(user, prefix) {
+  try {
+    await user.send({
+      content: `**death-by-bot commands**\nCurrent prefix: ${inline(prefix)}\n\n${formatCommandHelp(prefix)}`,
+      allowedMentions: { parse: [] },
+    });
+  } catch {
+    throw new CommandError(
+      'I could not DM you. Enable direct messages for this server and try again.',
+    );
+  }
+}
+
+function refreshActivity() {
+  if (!client.user) return;
+  const track = [...activeTracks.values()].at(-1);
+  client.user.setActivity(
+    track ? [...plainTitle(track.title)].slice(0, 128).join('') : null,
+    { type: ActivityType.Listening },
+  );
 }
 
 function trackName(track) {
-  return escapeMarkdown(String(track?.title || 'Unknown track')).slice(0, 150);
+  return escapeMarkdown(plainTitle(track?.title)).slice(0, 150);
+}
+
+function plainTitle(title) {
+  return String(title || 'Unknown track').replace(/\s+/gu, ' ').trim();
 }
 
 function formatQueue({ current, upcoming }) {
   if (!current && upcoming.length === 0) return 'The queue is empty.';
-
   const lines = current ? [`Now: **${trackName(current)}**`] : [];
   lines.push(
     ...upcoming.slice(0, 10).map((track, index) => `${index + 1}. ${trackName(track)}`),
@@ -159,9 +420,48 @@ function formatQueue({ current, upcoming }) {
   return lines.join('\n');
 }
 
+function addedText(result) {
+  const count = result.added.length;
+  return `Added ${count} track${count === 1 ? '' : 's'} to the queue.`;
+}
+
+function stoppedText(result) {
+  return `Stopped playback and cleared ${result.cleared} queued track${
+    result.cleared === 1 ? '' : 's'
+  }.`;
+}
+
+function providerName(source) {
+  return source === 'youtube' ? 'YouTube' : 'SoundCloud';
+}
+
+function formatDuration(seconds) {
+  const value = Math.max(0, Math.round(Number(seconds) || 0));
+  const minutes = Math.floor(value / 60);
+  return `${minutes}:${String(value % 60).padStart(2, '0')}`;
+}
+
+function gatewayPing() {
+  return Math.max(0, Math.round(Number(client.ws.ping) || 0));
+}
+
+function inline(value) {
+  return escapeMarkdown(String(value));
+}
+
 function userError(error) {
-  if (error instanceof MusicError) return error.message;
+  if (error instanceof MusicError || error instanceof CommandError) return error.message;
   return 'The command failed. Check the bot log for details.';
+}
+
+function logUnexpected(label, error) {
+  if (
+    !(error instanceof MusicError) &&
+    !(error instanceof CommandError) &&
+    !(error instanceof CaptionError)
+  ) {
+    console.error(`${label}:`, error);
+  }
 }
 
 function respond(interaction, content, ephemeral = false) {
@@ -173,4 +473,40 @@ function respond(interaction, content, ephemeral = false) {
   return interaction.deferred || interaction.replied
     ? interaction.editReply(payload)
     : interaction.reply(payload);
+}
+
+function reply(message, content) {
+  return message.reply({
+    content,
+    allowedMentions: { repliedUser: false },
+  });
+}
+
+class CommandError extends Error {}
+
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  for (const pending of pendingSearches.values()) clearTimeout(pending.timeout);
+  pendingSearches.clear();
+  await music.shutdown();
+  client.destroy();
+}
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, () => {
+    shutdown().finally(() => process.exit());
+  });
+}
+
+try {
+  const versions = await validateTools(paths);
+  await Promise.all([music.init(), prefixes.load()]);
+  console.log(`Media tools: yt-dlp ${versions.ytDlp}; ${versions.ffmpeg}`);
+  await client.login(token);
+} catch (error) {
+  await shutdown().catch(() => {});
+  console.error(`Startup failed: ${error.message}`);
+  process.exitCode = 1;
 }
