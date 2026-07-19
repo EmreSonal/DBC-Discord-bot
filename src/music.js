@@ -1,0 +1,614 @@
+import * as discordVoice from '@discordjs/voice';
+import { runProcess, spawnProcess, stopProcess } from './process.js';
+import { YouTubeCache } from './youtube-cache.js';
+
+const PLAYLIST_LIMIT = 25;
+const QUEUE_LIMIT = 100;
+const MAX_DURATION = 2 * 60 * 60;
+
+export class MusicError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'MusicError';
+    this.code = code;
+  }
+}
+
+export function querySource(query, preferred = 'youtube') {
+  const value = query?.trim();
+  if (!value) throw new MusicError('INVALID_QUERY', 'Enter a URL or search terms.');
+
+  if (/^https?:\/\//i.test(value)) {
+    let host;
+    try {
+      host = new URL(value).hostname.toLowerCase();
+    } catch {
+      throw new MusicError('INVALID_QUERY', 'The media URL is invalid.');
+    }
+
+    if (
+      host === 'youtu.be' ||
+      host === 'youtube.com' ||
+      host.endsWith('.youtube.com') ||
+      host === 'youtube-nocookie.com' ||
+      host.endsWith('.youtube-nocookie.com')
+    ) {
+      return { source: 'youtube', target: value, isUrl: true };
+    }
+    if (host === 'snd.sc' || host === 'soundcloud.com' || host.endsWith('.soundcloud.com')) {
+      return { source: 'soundcloud', target: value, isUrl: true };
+    }
+    throw new MusicError('UNSUPPORTED_SOURCE', 'Only YouTube and SoundCloud URLs are supported.');
+  }
+
+  if (!['youtube', 'soundcloud'].includes(preferred)) {
+    throw new MusicError('UNSUPPORTED_SOURCE', 'The search source is invalid.');
+  }
+
+  return {
+    source: preferred,
+    target: `${preferred === 'youtube' ? 'ytsearch1' : 'scsearch1'}:${value}`,
+    isUrl: false,
+  };
+}
+
+export async function resolveTracks(
+  query,
+  { source = 'youtube', ytDlpPath = 'yt-dlp', run = runProcess } = {},
+) {
+  const request = querySource(query, source);
+  let stdout;
+  try {
+    ({ stdout } = await run(
+      ytDlpPath,
+      [
+        '--ignore-config',
+        '--ignore-errors',
+        '--no-warnings',
+        '--no-progress',
+        '--js-runtimes',
+        'node',
+        '--skip-download',
+        '--playlist-end',
+        String(PLAYLIST_LIMIT),
+        '--dump-single-json',
+        '--',
+        request.target,
+      ],
+      { timeoutMs: 60_000, maxBuffer: 4 * 1024 * 1024 },
+    ));
+  } catch {
+    throw new MusicError(
+      'RESOLVE_FAILED',
+      `Could not resolve ${request.source === 'youtube' ? 'YouTube' : 'SoundCloud'} media.`,
+    );
+  }
+
+  let data;
+  try {
+    data = JSON.parse(stdout);
+  } catch {
+    throw new MusicError('RESOLVE_FAILED', 'The media provider returned invalid metadata.');
+  }
+
+  const entries = Array.isArray(data.entries) ? data.entries.slice(0, PLAYLIST_LIMIT) : [data];
+  const tracks = [];
+  let firstError;
+
+  for (const entry of entries) {
+    try {
+      const track = normalizeTrack(entry, request.source);
+      if (!tracks.some((item) => item.source === track.source && item.id === track.id)) {
+        tracks.push(track);
+      }
+    } catch (error) {
+      firstError ??= error;
+      if (!Array.isArray(data.entries)) throw error;
+    }
+  }
+
+  if (!tracks.length) {
+    throw firstError ?? new MusicError('NOT_FOUND', 'No playable tracks were found.');
+  }
+  return tracks;
+}
+
+export async function resolveSoundCloudStream(
+  track,
+  { ytDlpPath = 'yt-dlp', run = runProcess } = {},
+) {
+  let stdout;
+  try {
+    ({ stdout } = await run(
+      ytDlpPath,
+      [
+        '--ignore-config',
+        '--no-warnings',
+        '--no-progress',
+        '--js-runtimes',
+        'node',
+        '--no-playlist',
+        '--format',
+        'bestaudio/best',
+        '--dump-single-json',
+        '--',
+        track.url,
+      ],
+      { timeoutMs: 60_000, maxBuffer: 2 * 1024 * 1024 },
+    ));
+  } catch {
+    throw new MusicError(
+      'RESOLVE_FAILED',
+      'Could not refresh the SoundCloud stream.',
+    );
+  }
+
+  let data;
+  try {
+    data = JSON.parse(stdout);
+  } catch {
+    throw new MusicError('RESOLVE_FAILED', 'SoundCloud returned invalid stream metadata.');
+  }
+
+  if (!/^https?:\/\//i.test(data.url ?? '')) {
+    throw new MusicError('RESOLVE_FAILED', 'SoundCloud did not return an audio stream.');
+  }
+
+  const headers = Object.entries(data.http_headers ?? {})
+    .filter(([name, value]) => /^[\w-]+$/.test(name) && !/[\r\n]/.test(String(value)))
+    .map(([name, value]) => `${name}: ${value}`)
+    .join('\r\n');
+
+  return { url: data.url, headers };
+}
+
+export function voiceChannelId(memberOrId) {
+  if (typeof memberOrId === 'string') return memberOrId;
+  return memberOrId?.voice?.channelId ?? memberOrId?.voice?.channel?.id ?? memberOrId?.id ?? null;
+}
+
+export function sameVoiceChannel(session, memberOrId) {
+  return Boolean(session?.channelId && session.channelId === voiceChannelId(memberOrId));
+}
+
+export class MusicManager {
+  constructor({
+    ytDlpPath = 'yt-dlp',
+    ffmpegPath = 'ffmpeg',
+    idleMs = 60_000,
+    cache,
+    resolve = resolveTracks,
+    resolveSoundCloud = resolveSoundCloudStream,
+    run = runProcess,
+    spawn = spawnProcess,
+    voice = discordVoice,
+    onError,
+  } = {}) {
+    this.ytDlpPath = ytDlpPath;
+    this.ffmpegPath = ffmpegPath;
+    this.idleMs = idleMs;
+    this.run = run;
+    this.spawn = spawn;
+    this.voice = voice;
+    this.resolve = resolve;
+    this.resolveSoundCloud = resolveSoundCloud;
+    this.cache =
+      cache ?? new YouTubeCache({ ytDlpPath, ffmpegPath, run });
+    this.sessions = new Map();
+    this.onError = onError ?? defaultErrorReporter;
+  }
+
+  init() {
+    return this.cache.init();
+  }
+
+  async enqueue({ guild, voiceChannel, textChannel, query, source = 'youtube' }) {
+    if (!guild?.id || !voiceChannel?.id) {
+      throw new MusicError('VOICE_REQUIRED', 'Join a voice channel first.');
+    }
+
+    const initialSession = this.sessions.get(guild.id);
+    if (initialSession && initialSession.channelId !== voiceChannel.id) {
+      throw new MusicError(
+        'WRONG_VOICE_CHANNEL',
+        "Join the bot's voice channel to control playback.",
+      );
+    }
+
+    const resolved = await this.resolve(query, {
+      source,
+      ytDlpPath: this.ytDlpPath,
+      run: this.run,
+    });
+    const activeSession = this.sessions.get(guild.id);
+    if (activeSession && activeSession.channelId !== voiceChannel.id) {
+      throw new MusicError(
+        'WRONG_VOICE_CHANNEL',
+        "Join the bot's voice channel to control playback.",
+      );
+    }
+    const session = activeSession ?? this.#createSession(guild, voiceChannel.id);
+    try {
+      await session.ready;
+    } catch {
+      await this.#destroySession(session);
+      throw new MusicError('VOICE_CONNECTION_FAILED', 'Could not connect to the voice channel.');
+    }
+    clearTimeout(session.idleTimer);
+    session.idleTimer = null;
+
+    const available = QUEUE_LIMIT - session.queue.length - (session.current ? 1 : 0);
+    if (available <= 0) throw new MusicError('QUEUE_FULL', 'The queue is full.');
+    const added = resolved.slice(0, available).map((track) => ({ ...track, textChannel }));
+    session.queue.push(...added);
+    void this.#playNext(session);
+
+    return {
+      added: added.map(publicTrack),
+      ...this.getQueue(guild.id),
+    };
+  }
+
+  getQueue(guildId) {
+    const session = this.sessions.get(guildId);
+    return {
+      current: session?.current ? publicTrack(session.current) : null,
+      upcoming: session?.queue.map(publicTrack) ?? [],
+    };
+  }
+
+  skip(guildId, memberOrId) {
+    const session = this.#controlledSession(guildId, memberOrId);
+    if (!session.current) {
+      throw new MusicError('NOTHING_PLAYING', 'Nothing is playing.');
+    }
+
+    const skipped = publicTrack(session.current);
+    this.#finish(session, session.activeToken, null, true);
+    return skipped;
+  }
+
+  stop(guildId, memberOrId) {
+    const session = this.#controlledSession(guildId, memberOrId);
+    const cleared = session.queue.length;
+    session.queue.length = 0;
+    const stopped = Boolean(session.current);
+
+    if (stopped) this.#finish(session, session.activeToken, null, true);
+    else this.#armIdle(session);
+    return { stopped, cleared };
+  }
+
+  async leave(guildId, memberOrId) {
+    const session = this.#controlledSession(guildId, memberOrId);
+    await this.#destroySession(session);
+    return true;
+  }
+
+  async shutdown() {
+    await Promise.allSettled(
+      [...this.sessions.values()].map((session) => this.#destroySession(session)),
+    );
+    await this.cache.close();
+  }
+
+  #controlledSession(guildId, memberOrId) {
+    const session = this.sessions.get(guildId);
+    if (!session) throw new MusicError('NO_SESSION', 'The bot is not in a voice channel.');
+    if (!sameVoiceChannel(session, memberOrId)) {
+      throw new MusicError(
+        'WRONG_VOICE_CHANNEL',
+        "Join the bot's voice channel to control playback.",
+      );
+    }
+    return session;
+  }
+
+  #createSession(guild, channelId) {
+    const player = this.voice.createAudioPlayer({
+      behaviors: {
+        noSubscriber: this.voice.NoSubscriberBehavior?.Pause,
+      },
+    });
+    const connection = this.voice.joinVoiceChannel({
+      channelId,
+      guildId: guild.id,
+      adapterCreator: guild.voiceAdapterCreator,
+      selfDeaf: true,
+    });
+    const session = {
+      guildId: guild.id,
+      channelId,
+      player,
+      connection,
+      queue: [],
+      current: null,
+      prepared: null,
+      activeToken: 0,
+      idleTimer: null,
+      ready: null,
+    };
+
+    player.on('stateChange', (oldState, newState) => {
+      if (
+        newState.status === this.voice.AudioPlayerStatus.Idle &&
+        oldState.resource?.metadata?.token
+      ) {
+        this.#finish(session, oldState.resource.metadata.token);
+      }
+    });
+    player.on('error', (error) => {
+      this.#finish(session, error.resource?.metadata?.token ?? session.activeToken, error);
+    });
+    connection.subscribe(player);
+    this.sessions.set(guild.id, session);
+    session.ready = this.voice.entersState
+      ? this.voice.entersState(connection, this.voice.VoiceConnectionStatus.Ready, 20_000)
+      : Promise.resolve(connection);
+
+    const disconnected = this.voice.VoiceConnectionStatus?.Disconnected;
+    if (disconnected && connection.on && this.voice.entersState) {
+      connection.on(disconnected, async () => {
+        try {
+          await Promise.race([
+            this.voice.entersState(
+              connection,
+              this.voice.VoiceConnectionStatus.Signalling,
+              5_000,
+            ),
+            this.voice.entersState(
+              connection,
+              this.voice.VoiceConnectionStatus.Connecting,
+              5_000,
+            ),
+          ]);
+        } catch {
+          await this.#destroySession(session).catch(() => {});
+        }
+      });
+    }
+
+    const destroyed = this.voice.VoiceConnectionStatus?.Destroyed;
+    if (destroyed && connection.on) {
+      connection.on(destroyed, () => {
+        void this.#destroySession(session).catch(() => {});
+      });
+    }
+    return session;
+  }
+
+  async #playNext(session) {
+    if (
+      this.sessions.get(session.guildId) !== session ||
+      session.current ||
+      !session.queue.length
+    ) {
+      if (!session.current && !session.queue.length) this.#armIdle(session);
+      return;
+    }
+
+    clearTimeout(session.idleTimer);
+    session.idleTimer = null;
+    const track = session.queue.shift();
+    const token = ++session.activeToken;
+    session.current = track;
+
+    try {
+      const prepared =
+        track.source === 'youtube'
+          ? await this.#prepareYouTube(track, token)
+          : await this.#prepareSoundCloud(session, track, token);
+
+      if (
+        this.sessions.get(session.guildId) !== session ||
+        session.activeToken !== token ||
+        session.current !== track
+      ) {
+        await cleanupPrepared(prepared);
+        return;
+      }
+
+      session.prepared = prepared;
+      session.player.play(prepared.resource);
+    } catch (error) {
+      if (session.activeToken === token) this.#finish(session, token, error);
+    }
+  }
+
+  async #prepareYouTube(track, token) {
+    const lease = await this.cache.acquire(track);
+    const stream = lease.stream();
+    try {
+      return {
+        lease,
+        stream,
+        resource: this.voice.createAudioResource(stream, {
+          inputType: this.voice.StreamType.OggOpus,
+          metadata: { token },
+        }),
+      };
+    } catch (error) {
+      await closeStream(stream);
+      await lease.release();
+      throw error;
+    }
+  }
+
+  async #prepareSoundCloud(session, track, token) {
+    const input = await this.resolveSoundCloud(track, {
+      ytDlpPath: this.ytDlpPath,
+      run: this.run,
+    });
+    const args = [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-nostdin',
+      ...(input.headers ? ['-headers', `${input.headers}\r\n`] : []),
+      '-i',
+      input.url,
+      '-map',
+      '0:a:0',
+      '-vn',
+      '-ac',
+      '2',
+      '-ar',
+      '48000',
+      '-c:a',
+      'libopus',
+      '-f',
+      'opus',
+      'pipe:1',
+    ];
+    const child = this.spawn(this.ffmpegPath, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let resource;
+    try {
+      resource = this.voice.createAudioResource(child.stdout, {
+        inputType: this.voice.StreamType.OggOpus,
+        metadata: { token },
+      });
+    } catch (error) {
+      stopProcess(child);
+      throw error;
+    }
+    const prepared = { child, cancelled: false, stderr: '', resource };
+
+    child.stderr?.on('data', (chunk) => {
+      if (prepared.stderr.length < 64 * 1024) {
+        prepared.stderr += chunk.toString('utf8').slice(0, 64 * 1024 - prepared.stderr.length);
+      }
+    });
+    child.once('error', (error) => {
+      if (!prepared.cancelled) this.#finish(session, token, error);
+    });
+    child.once('close', (code) => {
+      if (!prepared.cancelled && code !== 0) {
+        this.#finish(
+          session,
+          token,
+          new Error(prepared.stderr.trim() || `FFmpeg exited with code ${code}.`),
+        );
+      }
+    });
+    return prepared;
+  }
+
+  #finish(session, token, error, stopPlayer = false) {
+    if (!token || session.activeToken !== token || !session.current) return;
+
+    const track = session.current;
+    const prepared = session.prepared;
+    session.current = null;
+    session.prepared = null;
+    session.activeToken += 1;
+    if (stopPlayer) session.player.stop(true);
+    void cleanupPrepared(prepared).catch(() => {});
+    if (error) void this.#report(error, track);
+    queueMicrotask(() => void this.#playNext(session));
+  }
+
+  #armIdle(session) {
+    if (session.idleTimer || this.sessions.get(session.guildId) !== session) return;
+    session.idleTimer = setTimeout(() => {
+      void this.#destroySession(session).catch(() => {});
+    }, this.idleMs);
+    session.idleTimer.unref?.();
+  }
+
+  async #destroySession(session) {
+    if (this.sessions.get(session.guildId) !== session) return;
+    this.sessions.delete(session.guildId);
+    clearTimeout(session.idleTimer);
+    session.queue.length = 0;
+    session.activeToken += 1;
+    session.current = null;
+    session.player.stop(true);
+    const cleanup = cleanupPrepared(session.prepared);
+    session.prepared = null;
+    if (session.connection.state?.status !== this.voice.VoiceConnectionStatus?.Destroyed) {
+      session.connection.destroy();
+    }
+    await cleanup;
+  }
+
+  async #report(error, track) {
+    try {
+      await this.onError(error, publicTrack(track), track.textChannel);
+    } catch {
+      // Reporting must not stop the queue.
+    }
+  }
+}
+
+function normalizeTrack(entry, source) {
+  if (!entry || entry._type === 'url_transparent' && !entry.id) {
+    throw new MusicError('UNAVAILABLE', 'A playlist entry is unavailable.');
+  }
+  if (entry.is_live || ['is_live', 'is_upcoming'].includes(entry.live_status)) {
+    throw new MusicError('LIVE_UNSUPPORTED', 'Live and upcoming media are not supported.');
+  }
+  if (entry.availability && !['public', 'unlisted'].includes(entry.availability)) {
+    throw new MusicError('UNAVAILABLE', 'Private or restricted media are not supported.');
+  }
+
+  const duration = Number(entry.duration);
+  if (!Number.isFinite(duration) || duration <= 0 || duration > MAX_DURATION) {
+    throw new MusicError('DURATION_UNSUPPORTED', 'Tracks must be no longer than two hours.');
+  }
+
+  const id = String(entry.id ?? '');
+  const url =
+    entry.webpage_url ??
+    entry.original_url ??
+    (/^https?:\/\//i.test(entry.url ?? '') ? entry.url : null) ??
+    (source === 'youtube' && id ? `https://www.youtube.com/watch?v=${id}` : null);
+  if (!id || !/^https?:\/\//i.test(url ?? '')) {
+    throw new MusicError('UNAVAILABLE', 'The media URL is unavailable.');
+  }
+
+  return {
+    id,
+    title: String(entry.title || 'Untitled').slice(0, 200),
+    duration,
+    url,
+    source,
+    thumbnail: entry.thumbnail ?? null,
+  };
+}
+
+function publicTrack(track) {
+  return {
+    id: track.id,
+    title: track.title,
+    duration: track.duration,
+    url: track.url,
+    source: track.source,
+    thumbnail: track.thumbnail ?? null,
+  };
+}
+
+async function cleanupPrepared(prepared) {
+  if (!prepared) return;
+  prepared.cancelled = true;
+  stopProcess(prepared.child);
+  await closeStream(prepared.stream);
+  await prepared.lease?.release();
+}
+
+function closeStream(stream) {
+  if (!stream || stream.closed) return Promise.resolve();
+  return new Promise((resolve) => {
+    stream.once('close', resolve);
+    if (!stream.destroyed) stream.destroy();
+  });
+}
+
+async function defaultErrorReporter(error, track, channel) {
+  console.error(`Playback failed (${track.source}:${track.id}):`, error);
+  await channel?.send({
+    content: `Could not play **${track.title.replaceAll('*', '')}**. Skipping it.`,
+    allowedMentions: { parse: [] },
+  });
+}
