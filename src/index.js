@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   ActionRowBuilder,
   ActivityType,
+  ChannelType,
   Client,
   escapeMarkdown,
   Events,
@@ -10,11 +11,14 @@ import {
   PermissionFlagsBits,
   StringSelectMenuBuilder,
 } from 'discord.js';
+import { AiChannelStore } from './ai-config.js';
+import { DiscordAssistant } from './assistant.js';
 import {
   CaptionError,
   CaptionService,
   handleCaptionInteraction,
   handleCaptionMessage,
+  resolveCaptionSource,
 } from './caption.js';
 import {
   formatCommandHelp,
@@ -22,6 +26,12 @@ import {
 } from './command.js';
 import { paths, requireEnv } from './config.js';
 import { MusicError, MusicManager } from './music.js';
+import {
+  NVIDIA_DEFAULT_FALLBACK_MODEL,
+  NVIDIA_DEFAULT_MODEL,
+  NVIDIA_DEFAULT_URL,
+  NvidiaClient,
+} from './nvidia.js';
 import { PrefixStore } from './prefix.js';
 import { validateTools } from './process.js';
 
@@ -37,6 +47,22 @@ const client = new Client({
 const activeTracks = new Map();
 const pendingSearches = new Map();
 const prefixes = new PrefixStore();
+const aiChannels = new AiChannelStore();
+const configuredNvidiaKey = process.env.NVIDIA_API_KEY?.trim();
+const nvidia = new NvidiaClient({
+  apiKey:
+    configuredNvidiaKey && configuredNvidiaKey !== 'your_nvidia_api_key'
+      ? configuredNvidiaKey
+      : '',
+  model: process.env.NVIDIA_MODEL?.trim() || NVIDIA_DEFAULT_MODEL,
+  fallbackModel:
+    process.env.NVIDIA_FALLBACK_MODEL?.trim() ||
+    NVIDIA_DEFAULT_FALLBACK_MODEL,
+  url: process.env.NVIDIA_API_URL?.trim() || NVIDIA_DEFAULT_URL,
+  onFallback: ({ from, to }) => {
+    console.warn(`AI model ${from} unavailable; using ${to}.`);
+  },
+});
 const music = new MusicManager({
   ytDlpPath: paths.ytDlp,
   ffmpegPath: paths.ffmpeg,
@@ -57,6 +83,11 @@ const captions = new CaptionService({
   ffmpegPath: paths.ffmpeg,
   ffprobePath: paths.ffprobe,
   fontPath: paths.font,
+});
+const assistant = new DiscordAssistant({
+  nvidia,
+  executeAction: executeAiAction,
+  onError: (error) => logUnexpected('AI response failed', error),
 });
 
 client.once(Events.ClientReady, (readyClient) => {
@@ -82,23 +113,33 @@ client.on(Events.MessageCreate, async (message) => {
 
   const prefix = prefixes.get(message.guild.id);
   const command = parsePrefixCommand(message.content, prefix);
-  if (!command) return;
-  if (!command.definition) {
-    await message.reply({
-      content: `Unknown command. Use ${inline(prefix)}help.`,
-      allowedMentions: { repliedUser: false },
-    }).catch(() => {});
+  if (command) {
+    if (!command.definition) {
+      await message.reply({
+        content: `Unknown command. Use ${inline(prefix)}help.`,
+        allowedMentions: { repliedUser: false },
+      }).catch(() => {});
+      return;
+    }
+
+    try {
+      await handlePrefixCommand(message, command, prefix);
+    } catch (error) {
+      logUnexpected('Prefix command failed', error);
+      await message.reply({
+        content: userError(error),
+        allowedMentions: { repliedUser: false },
+      }).catch(() => {});
+    }
     return;
   }
 
-  try {
-    await handlePrefixCommand(message, command, prefix);
-  } catch (error) {
-    logUnexpected('Prefix command failed', error);
-    await message.reply({
-      content: userError(error),
-      allowedMentions: { repliedUser: false },
-    }).catch(() => {});
+  if (aiChannels.get(message.guild.id) !== message.channel.id) return;
+  await assistant.handle(message).catch((error) => {
+    logUnexpected('AI message failed', error);
+  });
+  if (aiChannels.get(message.guild.id) !== message.channel.id) {
+    assistant.clear(message.channel.id);
   }
 });
 
@@ -158,6 +199,19 @@ async function handleSlashCommand(interaction) {
           `Prefix changed to ${inline(prefix)}. Try ${inline(prefix)}help.`,
           true,
         );
+        break;
+      }
+      case 'ai-channel': {
+        requireAdministrator(interaction.memberPermissions);
+        if (interaction.options.getBoolean('enabled') === false) {
+          await disableAiChannel(interaction.guildId);
+          await respond(interaction, 'AI chat disabled for this server.', true);
+          break;
+        }
+        const channel =
+          interaction.options.getChannel('channel') || interaction.channel;
+        await enableAiChannel(interaction.guild, channel);
+        await respond(interaction, aiChannelEnabledText(channel.id), true);
         break;
       }
       case 'ping':
@@ -224,6 +278,18 @@ async function handlePrefixCommand(message, command, prefix) {
         `Prefix changed to ${inline(command.argumentText)}. Try ${inline(command.argumentText)}help.`,
       );
       break;
+    case 'ai-channel': {
+      requireAdministrator(message.member.permissions);
+      if (command.argumentText.toLowerCase() === 'off') {
+        await disableAiChannel(message.guild.id);
+        await reply(message, 'AI chat disabled for this server.');
+        break;
+      }
+      const channel = await prefixAiChannel(message, command.argumentText);
+      await enableAiChannel(message.guild, channel);
+      await reply(message, aiChannelEnabledText(channel.id));
+      break;
+    }
     case 'ping':
       await messagePing(message);
       break;
@@ -234,7 +300,102 @@ async function handlePrefixCommand(message, command, prefix) {
   }
 }
 
-async function enqueueFrom(origin, query, source) {
+async function executeAiAction({ name, arguments: args }, message, { signal } = {}) {
+  try {
+    requireActiveAiAction(signal);
+    switch (name) {
+      case 'play_music': {
+        const result = await enqueueFrom(
+          message,
+          aiQuery(args.query),
+          aiProvider(args.provider),
+          signal,
+        );
+        return { ok: true, message: addedText(result) };
+      }
+      case 'search_music':
+        await startSearch({
+          query: aiQuery(args.query),
+          source: aiProvider(args.provider),
+          userId: message.author.id,
+          send: (payload) => message.reply(payload),
+          signal,
+        });
+        return { ok: true, message: 'Posted five music choices.' };
+      case 'show_queue':
+        return {
+          ok: true,
+          message: formatQueue(music.getQueue(message.guild.id)),
+        };
+      case 'skip_track': {
+        const track = await music.skip(message.guild.id, message.member);
+        return { ok: true, message: `Skipped ${plainTitle(track.title)}.` };
+      }
+      case 'stop_playback':
+        return {
+          ok: true,
+          message: stoppedText(await music.stop(message.guild.id, message.member)),
+        };
+      case 'leave_voice':
+        await music.leave(message.guild.id, message.member);
+        return { ok: true, message: 'Left the voice channel.' };
+      case 'caption_gif': {
+        requireAttachFiles(message);
+        const source = await resolveCaptionSource(message);
+        const result = await captions.caption(source, args.text, { signal });
+        requireActiveAiAction(signal);
+        await message.reply({
+          content: 'Captioned.',
+          files: [{ attachment: result.buffer, name: result.name }],
+          allowedMentions: { parse: [], repliedUser: false },
+        });
+        return { ok: true, message: 'Posted the captioned GIF.' };
+      }
+      case 'check_latency':
+        return {
+          ok: true,
+          message: `Gateway latency: ${gatewayPing()} ms.`,
+        };
+      case 'send_help':
+        await sendHelp(message.author, prefixes.get(message.guild.id));
+        return { ok: true, message: 'Sent the command list by DM.' };
+      case 'change_prefix': {
+        requireAdministrator(message.member.permissions);
+        await setPrefix(message.guild.id, args.prefix);
+        return {
+          ok: true,
+          message: `Prefix changed to ${String(args.prefix)}.`,
+        };
+      }
+      case 'configure_ai_channel': {
+        requireAdministrator(message.member.permissions);
+        if (args.enabled === false) {
+          await disableAiChannel(message.guild.id, false);
+          return { ok: true, message: 'AI chat disabled for this server.' };
+        }
+        const channelId = String(args.channel_id || '').trim();
+        if (channelId && !/^\d+$/u.test(channelId)) {
+          throw new CommandError('Choose a valid server channel.');
+        }
+        const channel = channelId
+          ? message.guild.channels.cache.get(channelId) ||
+            (await message.guild.channels.fetch(channelId).catch(() => null))
+          : message.channel;
+        if (!channel) throw new CommandError('I could not find that channel.');
+        await enableAiChannel(message.guild, channel, false);
+        return { ok: true, message: aiChannelEnabledText(channel.id) };
+      }
+      default:
+        return { ok: false, error: 'That Discord action is unavailable.' };
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    logUnexpected(`AI ${name} action failed`, error);
+    return { ok: false, error: userError(error) };
+  }
+}
+
+async function enqueueFrom(origin, query, source, signal) {
   const voiceChannel = requireVoice(origin);
   return music.enqueue({
     guild: origin.guild,
@@ -242,11 +403,14 @@ async function enqueueFrom(origin, query, source) {
     textChannel: origin.channel,
     query,
     source,
+    signal,
   });
 }
 
-async function startSearch({ query, source, userId, send }) {
-  const results = await music.search(query, source);
+async function startSearch({ query, source, userId, send, signal }) {
+  requireActiveAiAction(signal);
+  const results = await music.search(query, source, { signal });
+  requireActiveAiAction(signal);
   const customId = `music-search:${randomUUID()}`;
   const menu = new StringSelectMenuBuilder()
     .setCustomId(customId)
@@ -263,6 +427,12 @@ async function startSearch({ query, source, userId, send }) {
     components: [new ActionRowBuilder().addComponents(menu)],
     allowedMentions: { parse: [] },
   });
+  if (signal?.aborted) {
+    if (typeof prompt.delete === 'function') {
+      await prompt.delete().catch(() => {});
+    }
+    requireActiveAiAction(signal);
+  }
   const timeout = setTimeout(async () => {
     if (!pendingSearches.delete(customId)) return;
     await prompt.edit({
@@ -333,6 +503,12 @@ function requireVoice(origin) {
   return voiceChannel;
 }
 
+function requireActiveAiAction(signal) {
+  if (signal?.aborted) {
+    throw new CommandError('The AI action was cancelled.');
+  }
+}
+
 function requireAttachFiles(message) {
   const me = message.guild.members.me;
   if (!me || !message.channel.permissionsFor(me)?.has(PermissionFlagsBits.AttachFiles)) {
@@ -342,8 +518,67 @@ function requireAttachFiles(message) {
 
 function requireAdministrator(permissions) {
   if (!permissions?.has(PermissionFlagsBits.Administrator)) {
-    throw new CommandError('Only a server administrator can change the prefix.');
+    throw new CommandError('Only a server administrator can do that.');
   }
+}
+
+async function prefixAiChannel(message, argumentText) {
+  if (!argumentText) return message.channel;
+  const match = argumentText.match(/^<#(\d+)>$/u);
+  if (!match) {
+    throw new CommandError('Use this command with a channel mention or `off`.');
+  }
+  const channel =
+    message.guild.channels.cache.get(match[1]) ||
+    (await message.guild.channels.fetch(match[1]).catch(() => null));
+  if (!channel) throw new CommandError('I could not find that channel.');
+  return channel;
+}
+
+async function enableAiChannel(guild, channel, clearPrevious = true) {
+  validateAiChannel(guild, channel);
+  const previous = aiChannels.get(guild.id);
+  await aiChannels.set(guild.id, channel.id);
+  if (clearPrevious && previous && previous !== channel.id) {
+    assistant.clear(previous);
+  }
+}
+
+async function disableAiChannel(guildId, clearPrevious = true) {
+  const previous = aiChannels.get(guildId);
+  await aiChannels.clear(guildId);
+  if (clearPrevious && previous) assistant.clear(previous);
+}
+
+function validateAiChannel(guild, channel) {
+  if (
+    !channel ||
+    channel.guildId !== guild.id ||
+    ![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel.type)
+  ) {
+    throw new CommandError('Choose a server text or announcement channel.');
+  }
+  const permissions = guild.members.me && channel.permissionsFor(guild.members.me);
+  if (
+    !permissions?.has(PermissionFlagsBits.ViewChannel) ||
+    !permissions.has(PermissionFlagsBits.SendMessages) ||
+    !permissions.has(PermissionFlagsBits.ReadMessageHistory)
+  ) {
+    throw new CommandError(
+      'I need View Channel, Send Messages, and Read Message History there.',
+    );
+  }
+}
+
+function aiChannelEnabledText(channelId) {
+  const setup = nvidia.enabled
+    ? ''
+    : ' Check `NVIDIA_API_KEY` and the HTTPS `NVIDIA_API_URL`, then restart.';
+  return (
+    `AI chat enabled in <#${channelId}>. Every non-command message, replied-to ` +
+    `text, supported Discord image URL, and recent text context there is sent to ` +
+    `NVIDIA; web queries go to DuckDuckGo.${setup}`
+  );
 }
 
 async function setPrefix(guildId, prefix) {
@@ -353,6 +588,23 @@ async function setPrefix(guildId, prefix) {
     if (error instanceof TypeError) throw new CommandError(error.message);
     throw error;
   }
+}
+
+function aiQuery(value) {
+  const query = String(value || '').trim();
+  if (!query) throw new CommandError('A music query is required.');
+  if ([...query].length > 500) {
+    throw new CommandError('Music queries cannot exceed 500 characters.');
+  }
+  return query;
+}
+
+function aiProvider(value) {
+  const source = String(value || 'youtube').toLowerCase();
+  if (!['youtube', 'soundcloud'].includes(source)) {
+    throw new CommandError('Choose YouTube or SoundCloud.');
+  }
+  return source;
 }
 
 function providerQuery(text) {
@@ -450,7 +702,13 @@ function inline(value) {
 }
 
 function userError(error) {
-  if (error instanceof MusicError || error instanceof CommandError) return error.message;
+  if (
+    error instanceof MusicError ||
+    error instanceof CaptionError ||
+    error instanceof CommandError
+  ) {
+    return error.message;
+  }
   return 'The command failed. Check the bot log for details.';
 }
 
@@ -490,6 +748,7 @@ async function shutdown() {
   shuttingDown = true;
   for (const pending of pendingSearches.values()) clearTimeout(pending.timeout);
   pendingSearches.clear();
+  assistant.clearAll();
   await music.shutdown();
   client.destroy();
 }
@@ -502,8 +761,15 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 
 try {
   const versions = await validateTools(paths);
-  await Promise.all([music.init(), prefixes.load()]);
+  await Promise.all([music.init(), prefixes.load(), aiChannels.load()]);
   console.log(`Media tools: yt-dlp ${versions.ytDlp}; ${versions.ffmpeg}`);
+  console.log(
+    `AI: ${
+      nvidia.enabled
+        ? `${nvidia.model} (fallback ${nvidia.fallbackModel})`
+        : 'disabled (check NVIDIA configuration)'
+    }.`,
+  );
   await client.login(token);
 } catch (error) {
   await shutdown().catch(() => {});

@@ -1,4 +1,5 @@
 import {
+  ChannelType,
   escapeMarkdown,
   InteractionContextType,
   PermissionFlagsBits,
@@ -76,6 +77,19 @@ export const commands = [
         .setMaxLength(5)
         .setRequired(true),
     ),
+  guildCommand('ai-channel', 'Configure this server’s AI chat channel.')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addChannelOption((option) =>
+      option
+        .setName('channel')
+        .setDescription('AI chat channel. Defaults to the current channel.')
+        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement),
+    )
+    .addBooleanOption((option) =>
+      option
+        .setName('enabled')
+        .setDescription('Disable AI chat when set to false.'),
+    ),
   guildCommand('ping', 'Show the bot and Discord API latency.'),
   guildCommand('help', 'DM the command list to you.'),
 ];
@@ -104,6 +118,12 @@ export const commandHelp = Object.freeze([
     name: 'prefix',
     usage: '<new-prefix>',
     description: 'Change this server’s prefix. Administrators only.',
+    administratorOnly: true,
+  },
+  {
+    name: 'ai-channel',
+    usage: '[#channel|off]',
+    description: 'Configure this server’s AI chat channel. Administrators only.',
     administratorOnly: true,
   },
   { name: 'ping', usage: '', description: 'Show bot and Discord API latency.' },

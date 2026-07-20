@@ -20,6 +20,10 @@ const fail = (code, message) => {
   throw new CaptionError(code, message);
 };
 
+const requireActiveCaption = (signal) => {
+  if (signal?.aborted) fail('cancelled', 'Captioning was cancelled.');
+};
+
 const values = (collection) => {
   if (!collection) return [];
   if (Array.isArray(collection)) return collection;
@@ -182,6 +186,13 @@ const bodyChunks = async function* (body) {
   }
 };
 
+const cancelBody = async (body) => {
+  try {
+    if (typeof body?.cancel === 'function') await body.cancel();
+    else body?.destroy?.();
+  } catch {}
+};
+
 export async function downloadMedia(
   value,
   destination,
@@ -190,12 +201,20 @@ export async function downloadMedia(
     maxBytes = MAX_MEDIA_BYTES,
     maxRedirects = 5,
     timeoutMs = 30_000,
+    signal,
   } = {},
 ) {
   if (!isAllowedDiscordUrl(value)) fail('url', 'Only Discord-hosted GIFs are supported.');
+  requireActiveCaption(signal);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   timer.unref?.();
+  const cancel = () => controller.abort();
+  signal?.addEventListener?.('abort', cancel, { once: true });
   let current = new URL(value);
 
   try {
@@ -204,53 +223,71 @@ export async function downloadMedia(
       try {
         response = await fetchImpl(current, { redirect: 'manual', signal: controller.signal });
       } catch (error) {
-        if (controller.signal.aborted) fail('download', 'GIF download timed out.');
+        requireActiveCaption(signal);
+        if (timedOut) fail('download', 'GIF download timed out.');
         fail('download', 'Could not download that GIF.');
       }
-
-      if (REDIRECTS.has(response.status)) {
-        if (redirects >= maxRedirects) fail('download', 'Too many media redirects.');
-        const location = response.headers.get('location');
-        if (!location) fail('download', 'Invalid media redirect.');
-        current = new URL(location, current);
-        if (!isAllowedDiscordUrl(current)) fail('url', 'Media redirected outside Discord.');
-        await response.body?.cancel?.();
-        continue;
-      }
-      if (!response.ok) fail('download', `GIF download failed (${response.status}).`);
-
-      const declared = Number(response.headers.get('content-length'));
-      if (Number.isFinite(declared) && declared > maxBytes) {
-        fail('size', 'GIF must be 10 MiB or smaller.');
-      }
-
-      const file = await open(destination, 'wx');
-      let bytes = 0;
+      let consumed = false;
       try {
-        for await (const chunkValue of bodyChunks(response.body)) {
-          const chunk = Buffer.from(chunkValue);
-          bytes += chunk.length;
-          if (bytes > maxBytes) fail('size', 'GIF must be 10 MiB or smaller.');
-          await file.write(chunk);
+        if (REDIRECTS.has(response.status)) {
+          if (redirects >= maxRedirects) fail('download', 'Too many media redirects.');
+          const location = response.headers.get('location');
+          if (!location) fail('download', 'Invalid media redirect.');
+          current = new URL(location, current);
+          if (!isAllowedDiscordUrl(current)) fail('url', 'Media redirected outside Discord.');
+          continue;
         }
-      } catch (error) {
+        if (!response.ok) fail('download', `GIF download failed (${response.status}).`);
+
+        const declared = Number(response.headers.get('content-length'));
+        if (Number.isFinite(declared) && declared > maxBytes) {
+          fail('size', 'GIF must be 10 MiB or smaller.');
+        }
+
+        const file = await open(destination, 'wx');
+        let bytes = 0;
+        try {
+          for await (const chunkValue of bodyChunks(response.body)) {
+            const chunk = Buffer.from(chunkValue);
+            bytes += chunk.length;
+            if (bytes > maxBytes) fail('size', 'GIF must be 10 MiB or smaller.');
+            await file.write(chunk);
+          }
+          consumed = true;
+        } catch (error) {
+          await file.close();
+          await rm(destination, { force: true });
+          throw error;
+        }
         await file.close();
-        await rm(destination, { force: true });
-        throw error;
+        if (!bytes) {
+          await rm(destination, { force: true });
+          fail('download', 'The media response was empty.');
+        }
+        return { bytes, url: current.href };
+      } finally {
+        if (!consumed) await cancelBody(response.body);
       }
-      await file.close();
-      if (!bytes) {
-        await rm(destination, { force: true });
-        fail('download', 'The media response was empty.');
-      }
-      return { bytes, url: current.href };
     }
+  } catch (error) {
+    requireActiveCaption(signal);
+    if (timedOut && !(error instanceof CaptionError)) {
+      fail('download', 'GIF download timed out.');
+    }
+    throw error;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener?.('abort', cancel);
   }
 }
 
-export async function probeMedia(file, ffprobePath, runner = runProcess) {
+export async function probeMedia(
+  file,
+  ffprobePath,
+  runner = runProcess,
+  { signal } = {},
+) {
+  requireActiveCaption(signal);
   let result;
   try {
     result = await runner(
@@ -264,11 +301,13 @@ export async function probeMedia(file, ffprobePath, runner = runProcess) {
         'json',
         file,
       ],
-      { timeoutMs: 60_000, maxBuffer: 256 * 1024 },
+      { timeoutMs: 60_000, maxBuffer: 256 * 1024, signal },
     );
   } catch {
+    requireActiveCaption(signal);
     fail('probe', 'Could not read that GIF.');
   }
+  requireActiveCaption(signal);
 
   let data;
   try {
@@ -316,12 +355,25 @@ export class CaptionQueue {
     this.pending = [];
   }
 
-  run(task) {
+  run(task, { signal } = {}) {
+    if (signal?.aborted) {
+      return Promise.reject(new CaptionError('cancelled', 'Captioning was cancelled.'));
+    }
     if (this.active) {
       if (this.pending.length >= this.maxPending) {
         return Promise.reject(new CaptionError('busy', 'Caption queue is full. Try again later.'));
       }
-      return new Promise((resolve, reject) => this.pending.push({ task, resolve, reject }));
+      return new Promise((resolve, reject) => {
+        const entry = { task, resolve, reject, signal, cancel: null };
+        entry.cancel = () => {
+          const index = this.pending.indexOf(entry);
+          if (index < 0) return;
+          this.pending.splice(index, 1);
+          reject(new CaptionError('cancelled', 'Captioning was cancelled.'));
+        };
+        signal?.addEventListener?.('abort', entry.cancel, { once: true });
+        this.pending.push(entry);
+      });
     }
     return this.#start(task);
   }
@@ -333,7 +385,10 @@ export class CaptionQueue {
     } finally {
       this.active = false;
       const next = this.pending.shift();
-      if (next) this.#start(next.task).then(next.resolve, next.reject);
+      if (next) {
+        next.signal?.removeEventListener?.('abort', next.cancel);
+        this.#start(next.task).then(next.resolve, next.reject);
+      }
     }
   }
 }
@@ -357,7 +412,7 @@ export class CaptionService {
     this.queue = new CaptionQueue();
   }
 
-  caption(source, text) {
+  caption(source, text, { signal } = {}) {
     const normalized =
       typeof source === 'string' ? { url: source, type: mediaType(source) } : source;
     if (
@@ -368,23 +423,37 @@ export class CaptionService {
       return Promise.reject(new CaptionError('url', 'Only Discord-hosted GIFs are supported.'));
     }
     const lines = wrapCaption(text);
-    return this.queue.run(() => this.#caption(normalized, lines));
+    return this.queue.run(
+      () => {
+        requireActiveCaption(signal);
+        return this.#caption(normalized, lines, signal);
+      },
+      { signal },
+    );
   }
 
-  async #caption(source, lines) {
+  async #caption(source, lines, signal) {
+    requireActiveCaption(signal);
     const directory = await mkdtemp(join(this.tmpDir, 'death-by-bot-caption-'));
     const input = join(directory, `input.${source.type}`);
     const captionFile = join(directory, 'caption.txt');
 
     try {
       await writeFile(captionFile, lines.join('\n'), 'utf8');
-      await downloadMedia(source.url, input, { fetchImpl: this.fetchImpl });
-      const media = await probeMedia(input, this.ffprobePath, this.runner);
+      requireActiveCaption(signal);
+      await downloadMedia(source.url, input, {
+        fetchImpl: this.fetchImpl,
+        signal,
+      });
+      const media = await probeMedia(input, this.ffprobePath, this.runner, {
+        signal,
+      });
 
       for (const [maxWidth, fps] of [
         [640, 15],
         [480, 12],
       ]) {
+        requireActiveCaption(signal);
         const width = Math.min(maxWidth, media.width);
         const output = join(directory, `caption-${maxWidth}.gif`);
         const filter = buildCaptionFilter(lines, captionFile, this.fontPath, width, fps);
@@ -407,11 +476,13 @@ export class CaptionService {
               '0',
               output,
             ],
-            { timeoutMs: 60_000, maxBuffer: 512 * 1024 },
+            { timeoutMs: 60_000, maxBuffer: 512 * 1024, signal },
           );
         } catch {
+          requireActiveCaption(signal);
           fail('render', 'Could not caption that GIF.');
         }
+        requireActiveCaption(signal);
         if ((await stat(output)).size <= MAX_MEDIA_BYTES) {
           return {
             buffer: await readFile(output),
