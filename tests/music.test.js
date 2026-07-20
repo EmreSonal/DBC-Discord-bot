@@ -136,6 +136,24 @@ test('classifies URLs and provider searches', () => {
   });
 });
 
+test('cancels provider resolution before it can enqueue music', async () => {
+  const controller = new AbortController();
+  const pending = resolveTracks('cancel me', {
+    signal: controller.signal,
+    run: async (_command, _args, { signal }) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('cancelled')));
+      }),
+  });
+
+  controller.abort();
+
+  await assert.rejects(
+    pending,
+    (error) => error instanceof MusicError && error.code === 'CANCELLED',
+  );
+});
+
 test('resolves and filters public non-live playlist tracks', async () => {
   let args;
   const entries = [
@@ -175,9 +193,10 @@ test('searches the top five results from the selected provider', async () => {
   const youtube = await searchTracks('test song', { source: 'youtube', run });
   const soundcloud = await searchTracks('test song', { source: 'soundcloud', run });
 
-  assert.equal(calls[0].at(-1), 'ytsearch5:test song');
-  assert.equal(calls[1].at(-1), 'scsearch5:test song');
-  assert.equal(calls[0][calls[0].indexOf('--playlist-end') + 1], '5');
+  assert.equal(calls[0].at(-1), 'ytsearch15:test song');
+  assert.equal(calls[1].at(-1), 'scsearch15:test song');
+  assert(calls.every((args) => args.includes('--flat-playlist')));
+  assert.equal(calls[0][calls[0].indexOf('--playlist-end') + 1], '15');
   assert.equal(youtube.length, 5);
   assert.equal(soundcloud.length, 5);
   assert(youtube.every(({ source }) => source === 'youtube'));
@@ -188,6 +207,23 @@ test('searches the top five results from the selected provider', async () => {
   await assert.rejects(searchTracks('song', { source: 'other' }), {
     code: 'UNSUPPORTED_SOURCE',
   });
+});
+
+test('backfills five search choices after invalid provider entries', async () => {
+  const entries = [
+    { ...metadata('private0001'), availability: 'private' },
+    { ...metadata('live0000001'), is_live: true },
+    ...Array.from({ length: 6 }, (_, index) => metadata(`valid00000${index}`)),
+  ];
+  const tracks = await searchTracks('test song', {
+    run: async () => ({ stdout: JSON.stringify({ entries }), stderr: '' }),
+  });
+
+  assert.equal(tracks.length, 5);
+  assert.deepEqual(
+    tracks.map(({ id }) => id),
+    ['valid000000', 'valid000001', 'valid000002', 'valid000003', 'valid000004'],
+  );
 });
 
 test('rejects an invalid direct track and malformed metadata', async () => {

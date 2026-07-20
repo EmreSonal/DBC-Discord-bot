@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { AI_TOOLS } from '../src/assistant.js';
 import {
   commandHelp,
   commands,
@@ -20,6 +21,7 @@ test('registers the expected guild commands', () => {
       'leave',
       'caption',
       'prefix',
+      'ai-channel',
       'ping',
       'help',
     ],
@@ -33,6 +35,7 @@ test('commands expose required inputs and permissions', () => {
   const search = data.find(({ name }) => name === 'search');
   const caption = data.find(({ name }) => name === 'caption');
   const prefix = data.find(({ name }) => name === 'prefix');
+  const aiChannel = data.find(({ name }) => name === 'ai-channel');
 
   assert.equal(play.options.find(({ name }) => name === 'query').required, true);
   assert.equal(play.options.find(({ name }) => name === 'source').required, false);
@@ -42,6 +45,19 @@ test('commands expose required inputs and permissions', () => {
   assert.equal(caption.options.find(({ name }) => name === 'gif').required, true);
   assert.equal(prefix.options.find(({ name }) => name === 'prefix').required, true);
   assert.notEqual(prefix.default_member_permissions, undefined);
+  assert.notEqual(aiChannel.default_member_permissions, undefined);
+  assert.equal(
+    aiChannel.options.find(({ name }) => name === 'channel').required,
+    false,
+  );
+  assert.deepEqual(
+    aiChannel.options.find(({ name }) => name === 'channel').channel_types,
+    [0, 5],
+  );
+  assert.equal(
+    aiChannel.options.find(({ name }) => name === 'enabled').required,
+    false,
+  );
 });
 
 test('prefix metadata covers every slash command', () => {
@@ -49,6 +65,26 @@ test('prefix metadata covers every slash command', () => {
     commandHelp.map(({ name }) => name),
     commands.map((command) => command.name),
   );
+});
+
+test('AI actions cover every slash and prefix command', () => {
+  const actionNames = AI_TOOLS
+    .map((tool) => tool.function.name)
+    .filter((name) => name !== 'web_search');
+  assert.deepEqual(actionNames, [
+    'play_music',
+    'search_music',
+    'show_queue',
+    'skip_track',
+    'stop_playback',
+    'leave_voice',
+    'caption_gif',
+    'check_latency',
+    'send_help',
+    'change_prefix',
+    'configure_ai_channel',
+  ]);
+  assert.equal(actionNames.length, commands.length);
 });
 
 test('parses custom-prefix commands and preserves argument text', () => {

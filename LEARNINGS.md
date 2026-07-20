@@ -12,3 +12,18 @@
 - FFmpeg `drawtext` needs a full-panel `boxw`/`boxh` plus `text_align=C+M` to center each line; centering `text_w` only centers the multiline block while leaving shorter lines left-aligned.
 - On Windows, use `npm.cmd` when PowerShell execution policy blocks `npm.ps1`.
 - Keep temporary media bounded and clean it in success, failure, startup, and shutdown paths.
+- Cancel abandoned media response bodies and remove aborted caption jobs from the pending queue promptly.
+- Treat images, replies, web results, and tool-result text as untrusted; authorize Discord actions only from the current user's own explicit request.
+- Bound AI work by user rate, per-channel queue, total tool calls, and one side-effecting action per message; cancel queued, provider, web, and media-subprocess work when AI is disabled or moved.
+- Preserve leading whitespace when splitting fenced code into Discord-sized messages.
+- Require HTTPS before attaching a bearer key to a configurable inference endpoint.
+- DuckDuckGo's HTML endpoint requires browser-compatible request headers; cancel rejected, oversized, timed-out, and caller-cancelled response bodies.
+- Do not retain selectively ignored `NO_REPLY` turns in AI history: they can bias later direct mentions toward silence. A direct request must retry cleanly or return a visible fallback.
+- Use metadata-only provider search and resolve audio only after selection; eager SoundCloud extraction lets one DRM result abort the entire result set.
+- Overfetch provider metadata before filtering so invalid or duplicate leading results do not reduce the promised five choices.
+- Bind model-selected searches and action arguments to the current author text, and reject explicit negation before any tool changes Discord state.
+- Bind action arguments to the clause that contains the action; whole-message word matching can synthesize a song query from unrelated clauses.
+- Do not treat every question mark or arbitrary user mention as addressing the bot. Force replies only for the bot or strong task language, and block tools when another user is the recipient.
+- Match provider negation with provider-specific phrases; a broad nearby-word regex both misses `not from SoundCloud` and misreads unrelated text such as `don't stop; use SoundCloud`.
+- NVIDIA may list a hosted model yet return 404 “function not found for account”; treat that as model unavailability and use a tested same-provider fallback rather than blaming the API key or request schema.
+- Report automated and provider verification separately from visible Discord end-to-end confirmation; passing mocks and API calls does not prove the live message path.

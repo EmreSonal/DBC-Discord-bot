@@ -4,6 +4,7 @@ import { YouTubeCache } from './youtube-cache.js';
 
 const PLAYLIST_LIMIT = 25;
 const SEARCH_LIMIT = 5;
+const SEARCH_CANDIDATE_LIMIT = 15;
 const QUEUE_LIMIT = 100;
 const MAX_DURATION = 2 * 60 * 60;
 
@@ -12,6 +13,28 @@ export class MusicError extends Error {
     super(message);
     this.name = 'MusicError';
     this.code = code;
+  }
+}
+
+function requireActiveRequest(signal) {
+  if (signal?.aborted) {
+    throw new MusicError('CANCELLED', 'The music request was cancelled.');
+  }
+}
+
+async function waitForRequest(promise, signal) {
+  if (!signal) return promise;
+  requireActiveRequest(signal);
+  let cancel;
+  const cancelled = new Promise((_resolve, reject) => {
+    cancel = () =>
+      reject(new MusicError('CANCELLED', 'The music request was cancelled.'));
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+  try {
+    return await Promise.race([promise, cancelled]);
+  } finally {
+    signal.removeEventListener('abort', cancel);
   }
 }
 
@@ -55,20 +78,33 @@ export function querySource(query, preferred = 'youtube') {
 
 export async function resolveTracks(
   query,
-  { source = 'youtube', ytDlpPath = 'yt-dlp', run = runProcess } = {},
+  {
+    source = 'youtube',
+    ytDlpPath = 'yt-dlp',
+    run = runProcess,
+    signal,
+  } = {},
 ) {
+  requireActiveRequest(signal);
   const request = querySource(query, source);
   return requestTracks(request, {
     limit: PLAYLIST_LIMIT,
     ytDlpPath,
     run,
+    signal,
   });
 }
 
 export async function searchTracks(
   query,
-  { source = 'youtube', ytDlpPath = 'yt-dlp', run = runProcess } = {},
+  {
+    source = 'youtube',
+    ytDlpPath = 'yt-dlp',
+    run = runProcess,
+    signal,
+  } = {},
 ) {
+  requireActiveRequest(signal);
   const value = query?.trim();
   if (!value) throw new MusicError('INVALID_QUERY', 'Enter search terms.');
   if (/^https?:\/\//i.test(value)) {
@@ -81,13 +117,23 @@ export async function searchTracks(
   return requestTracks(
     {
       source,
-      target: `${source === 'youtube' ? 'ytsearch' : 'scsearch'}${SEARCH_LIMIT}:${value}`,
+      target: `${source === 'youtube' ? 'ytsearch' : 'scsearch'}${SEARCH_CANDIDATE_LIMIT}:${value}`,
+      flat: true,
     },
-    { limit: SEARCH_LIMIT, ytDlpPath, run },
+    {
+      limit: SEARCH_LIMIT,
+      entryLimit: SEARCH_CANDIDATE_LIMIT,
+      ytDlpPath,
+      run,
+      signal,
+    },
   );
 }
 
-async function requestTracks(request, { limit, ytDlpPath, run }) {
+async function requestTracks(
+  request,
+  { limit, entryLimit = limit, ytDlpPath, run, signal },
+) {
   let stdout;
   let stderr = '';
   try {
@@ -101,17 +147,20 @@ async function requestTracks(request, { limit, ytDlpPath, run }) {
         '--js-runtimes',
         'node',
         '--skip-download',
+        ...(request.flat ? ['--flat-playlist'] : []),
         '--playlist-end',
-        String(limit),
+        String(entryLimit),
         '--dump-single-json',
         '--',
         request.target,
       ],
-      { timeoutMs: 60_000, maxBuffer: 4 * 1024 * 1024 },
+      { timeoutMs: 60_000, maxBuffer: 4 * 1024 * 1024, signal },
     ));
   } catch (error) {
+    requireActiveRequest(signal);
     throw providerRequestError(error, request.source, 'resolve');
   }
+  requireActiveRequest(signal);
 
   let data;
   try {
@@ -122,7 +171,9 @@ async function requestTracks(request, { limit, ytDlpPath, run }) {
     throw new MusicError('RESOLVE_FAILED', 'The media provider returned invalid metadata.');
   }
 
-  const entries = Array.isArray(data.entries) ? data.entries.slice(0, limit) : [data];
+  const entries = Array.isArray(data.entries)
+    ? data.entries.slice(0, entryLimit)
+    : [data];
   const tracks = [];
   let firstError;
 
@@ -143,7 +194,7 @@ async function requestTracks(request, { limit, ytDlpPath, run }) {
     if (providerError) throw providerError;
     throw firstError ?? new MusicError('NOT_FOUND', 'No playable tracks were found.');
   }
-  return tracks;
+  return tracks.slice(0, limit);
 }
 
 export async function resolveSoundCloudStream(
@@ -238,15 +289,24 @@ export class MusicManager {
     return this.cache.init();
   }
 
-  search(query, source = 'youtube') {
+  search(query, source = 'youtube', { signal } = {}) {
     return this.resolveSearch(query, {
       source,
       ytDlpPath: this.ytDlpPath,
       run: this.run,
+      signal,
     });
   }
 
-  async enqueue({ guild, voiceChannel, textChannel, query, source = 'youtube' }) {
+  async enqueue({
+    guild,
+    voiceChannel,
+    textChannel,
+    query,
+    source = 'youtube',
+    signal,
+  }) {
+    requireActiveRequest(signal);
     if (!guild?.id || !voiceChannel?.id) {
       throw new MusicError('VOICE_REQUIRED', 'Join a voice channel first.');
     }
@@ -263,7 +323,9 @@ export class MusicManager {
       source,
       ytDlpPath: this.ytDlpPath,
       run: this.run,
+      signal,
     });
+    requireActiveRequest(signal);
     const activeSession = this.sessions.get(guild.id);
     if (activeSession && activeSession.channelId !== voiceChannel.id) {
       throw new MusicError(
@@ -273,10 +335,19 @@ export class MusicManager {
     }
     const session = activeSession ?? this.#createSession(guild, voiceChannel.id);
     try {
-      await session.ready;
+      await waitForRequest(session.ready, signal);
     } catch {
+      if (signal?.aborted) {
+        if (!activeSession) await this.#destroySession(session);
+        requireActiveRequest(signal);
+      }
       await this.#destroySession(session);
+      requireActiveRequest(signal);
       throw new MusicError('VOICE_CONNECTION_FAILED', 'Could not connect to the voice channel.');
+    }
+    if (signal?.aborted) {
+      if (!activeSession) await this.#destroySession(session);
+      requireActiveRequest(signal);
     }
     clearTimeout(session.idleTimer);
     session.idleTimer = null;

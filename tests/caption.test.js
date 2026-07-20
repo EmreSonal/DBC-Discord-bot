@@ -34,6 +34,16 @@ const response = (body = 'gif', { status = 200, headers = {} } = {}) => ({
   body: Readable.from([Buffer.from(body)]),
 });
 
+const trackedResponse = (...args) => {
+  const value = response(...args);
+  let cancellations = 0;
+  value.body.cancel = async () => {
+    cancellations += 1;
+    value.body.destroy();
+  };
+  return { value, cancellations: () => cancellations };
+};
+
 test('allows only HTTPS Discord media hosts', () => {
   assert.equal(isAllowedDiscordUrl(discordGif), true);
   assert.equal(isAllowedDiscordUrl('https://images-ext-2.discordapp.net/external/a/test.gif'), true);
@@ -112,32 +122,52 @@ test('wraps at most four lines and enforces 200 code points', () => {
   assert.throws(() => wrapCaption(' \n '), /required/);
 });
 
-test('rejects redirects outside Discord and declared oversized media', async (t) => {
+test('cancels response bodies for rejected and oversized downloads', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'caption-download-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
 
+  const denied = trackedResponse('denied', { status: 403 });
+  await assert.rejects(
+    downloadMedia(discordGif, join(directory, 'denied.gif'), {
+      fetchImpl: async () => denied.value,
+    }),
+    /failed \(403\)/,
+  );
+  assert.equal(denied.cancellations(), 1);
+
+  const redirect = trackedResponse('', {
+    status: 302,
+    headers: { location: 'https://evil.test/test.gif' },
+  });
   await assert.rejects(
     downloadMedia(discordGif, join(directory, 'redirect.gif'), {
-      fetchImpl: async () =>
-        response('', { status: 302, headers: { location: 'https://evil.test/test.gif' } }),
+      fetchImpl: async () => redirect.value,
     }),
     /outside Discord/,
   );
+  assert.equal(redirect.cancellations(), 1);
+
+  const declared = trackedResponse('', {
+    headers: { 'content-length': String(MAX_MEDIA_BYTES + 1) },
+  });
   await assert.rejects(
     downloadMedia(discordGif, join(directory, 'large.gif'), {
-      fetchImpl: async () =>
-        response('', { headers: { 'content-length': String(MAX_MEDIA_BYTES + 1) } }),
+      fetchImpl: async () => declared.value,
     }),
     /10 MiB/,
   );
+  assert.equal(declared.cancellations(), 1);
+
   const streamed = join(directory, 'streamed.gif');
+  const streaming = trackedResponse('1234');
   await assert.rejects(
     downloadMedia(discordGif, streamed, {
-      fetchImpl: async () => response('1234'),
+      fetchImpl: async () => streaming.value,
       maxBytes: 3,
     }),
     /10 MiB/,
   );
+  assert.equal(streaming.cancellations(), 1);
   await assert.rejects(statFile(streamed));
 });
 
@@ -262,6 +292,104 @@ test('service removes temporary files after processing failure', async (t) => {
   });
   await assert.rejects(service.caption({ url: discordGif, type: 'gif' }, 'hello'), /Could not/);
   assert.match(renderFilter, /scale=100/);
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test('service cancels an in-progress render and removes its files', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'caption-cancel-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const controller = new AbortController();
+  let rendering;
+  const started = new Promise((resolve) => {
+    rendering = resolve;
+  });
+  const service = new CaptionService({
+    fontPath: 'font.ttf',
+    fetchImpl: async () => response('GIF89a'),
+    runner: async (command, _args, { signal }) => {
+      if (command === 'ffprobe') {
+        return {
+          stdout: JSON.stringify({
+            streams: [{ codec_type: 'video', width: 100, height: 100 }],
+            format: { duration: '1' },
+          }),
+        };
+      }
+      rendering();
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('cancelled')));
+      });
+    },
+    tmpDir: directory,
+  });
+  const pending = service.caption(
+    { url: discordGif, type: 'gif' },
+    'hello',
+    { signal: controller.signal },
+  );
+  await started;
+
+  controller.abort();
+
+  await assert.rejects(pending, { code: 'cancelled' });
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test('service promptly removes cancelled jobs from the caption queue', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'caption-queued-cancel-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const controller = new AbortController();
+  let releaseFirst;
+  let markStarted;
+  let renders = 0;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const service = new CaptionService({
+    fontPath: 'font.ttf',
+    fetchImpl: async () => response('GIF89a'),
+    runner: async (command, args) => {
+      if (command === 'ffprobe') {
+        return {
+          stdout: JSON.stringify({
+            streams: [{ codec_type: 'video', width: 100, height: 100 }],
+            format: { duration: '1' },
+          }),
+        };
+      }
+      renders += 1;
+      if (renders === 1) {
+        markStarted();
+        await new Promise((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      await writeFile(args.at(-1), 'GIF89a');
+      return { stdout: '', stderr: '' };
+    },
+    tmpDir: directory,
+  });
+  const first = service.caption({ url: discordGif, type: 'gif' }, 'first');
+  await started;
+  const queued = service.caption(
+    { url: discordGif, type: 'gif' },
+    'cancel me',
+    { signal: controller.signal },
+  );
+
+  controller.abort();
+  const cancelled = queued.catch((error) => error);
+  const outcome = await Promise.race([
+    cancelled,
+    new Promise((resolve) => setImmediate(() => resolve('still pending'))),
+  ]);
+  const replacement = service.caption({ url: discordGif, type: 'gif' }, 'replacement');
+  releaseFirst();
+  await Promise.all([first, replacement]);
+
+  assert.notEqual(outcome, 'still pending');
+  assert.equal(outcome.code, 'cancelled');
+  assert.equal(renders, 2);
   assert.deepEqual(await readdir(directory), []);
 });
 
