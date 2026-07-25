@@ -1,6 +1,7 @@
 # Project memory
 
 - The bot is an ECMAScript-module Node.js project targeting Node 24.17 or newer.
+- `run.bat` starts the bot from the project root through the existing `npm start` script and pauses when startup fails.
 - Runtime dependencies are intentionally limited to `discord.js` and `@discordjs/voice`.
 - Command behavior should stay consistent between slash commands and the guild-configurable text prefix.
 - Guild prefixes default to `!` and persist in `.data/prefixes.json`; `/prefix` and its text form require Administrator.

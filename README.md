@@ -33,6 +33,9 @@ npm.cmd run deploy
 npm.cmd start
 ```
 
+After setup and command deployment, you can also double-click `run.bat` to
+start the bot.
+
 ## Commands
 
 Every command has a slash and text form. The text prefix defaults to `!` and is
