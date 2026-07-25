@@ -43,6 +43,11 @@ test('commands expose required inputs and permissions', () => {
   assert.equal(search.options.find(({ name }) => name === 'provider').required, true);
   assert.equal(caption.options.find(({ name }) => name === 'text').required, true);
   assert.equal(caption.options.find(({ name }) => name === 'gif').required, true);
+  assert.match(caption.description, /image or animated GIF/u);
+  assert.match(
+    caption.options.find(({ name }) => name === 'gif').description,
+    /Image, GIF, or MP4/u,
+  );
   assert.equal(prefix.options.find(({ name }) => name === 'prefix').required, true);
   assert.notEqual(prefix.default_member_permissions, undefined);
   assert.notEqual(aiChannel.default_member_permissions, undefined);

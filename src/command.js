@@ -53,7 +53,7 @@ export const commands = [
   guildCommand('skip', 'Skip the current track.'),
   guildCommand('stop', 'Stop playback and clear the queue.'),
   guildCommand('leave', 'Clear the queue and leave voice.'),
-  guildCommand('caption', 'Add a caption above an animated GIF.')
+  guildCommand('caption', 'Add a caption above an image or animated GIF.')
     .addStringOption((option) =>
       option
         .setName('text')
@@ -64,7 +64,7 @@ export const commands = [
     .addAttachmentOption((option) =>
       option
         .setName('gif')
-        .setDescription('Animated GIF to caption.')
+        .setDescription('Image, GIF, or MP4 GIF to caption.')
         .setRequired(true),
     ),
   guildCommand('prefix', 'Change this server’s command prefix.')
@@ -111,8 +111,8 @@ export const commandHelp = Object.freeze([
   { name: 'leave', usage: '', description: 'Clear the queue and leave voice.' },
   {
     name: 'caption',
-    usage: '<text> + GIF attachment/reply',
-    description: 'Add a caption above an animated GIF.',
+    usage: '<text> + image/GIF attachment or reply',
+    description: 'Add a caption above an image or animated GIF.',
   },
   {
     name: 'prefix',

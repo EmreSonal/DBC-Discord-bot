@@ -1,6 +1,6 @@
 # death-by-bot
 
-A small Discord music and GIF caption bot.
+A small Discord music and image caption bot.
 
 ## Setup
 
@@ -41,10 +41,11 @@ stored per server in `.data/prefixes.json`.
 - `/play`, `!play <youtube|soundcloud> <query>`
 - `/search`, `!search <youtube|soundcloud> <query>`
 - `/queue`, `/skip`, `/stop`, `/leave` and their `!` forms
-- `/caption`, or `!caption <text>` with a GIF attachment/reply
+- `/caption`, or `!caption <text>` with a PNG, JPEG, WebP, GIF, or MP4 attachment/reply
 - `/prefix`, `/ai-channel`, `/ping`, `/help` and their `!` forms
 
 `/search` and `!search` return five results for the requester to choose from.
+Static caption inputs are converted to GIF output after the caption is added.
 The prefix and AI-channel commands require Administrator permission. `/help`
 and `!help` DM the full command list.
 

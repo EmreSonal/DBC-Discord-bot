@@ -16,12 +16,16 @@ import {
   isAllowedDiscordUrl,
   probeMedia,
   resolveCaptionSource,
+  sourceFromAttachment,
   sourceFromEmbed,
   wrapCaption,
 } from '../src/caption.js';
 
 const discordGif = 'https://cdn.discordapp.com/attachments/1/2/test.gif';
 const discordMp4 = 'https://media.discordapp.net/attachments/1/2/test.mp4';
+const discordPng = 'https://cdn.discordapp.com/attachments/1/2/test.png';
+const discordJpeg = 'https://cdn.discordapp.com/attachments/1/2/test.jpeg';
+const discordWebp = 'https://media.discordapp.net/attachments/1/2/test.webp';
 
 const response = (body = 'gif', { status = 200, headers = {} } = {}) => ({
   status,
@@ -54,13 +58,13 @@ test('allows only HTTPS Discord media hosts', () => {
 
 test('resolves direct, replied, then embedded media', async () => {
   const direct = {
-    attachments: new Map([['a', { url: discordGif, contentType: 'image/gif' }]]),
+    attachments: new Map([['a', { url: discordPng, contentType: 'image/png' }]]),
     reference: {},
     fetchReference: async () => ({
       attachments: new Map([['b', { url: discordMp4, contentType: 'video/mp4' }]]),
     }),
   };
-  assert.deepEqual(await resolveCaptionSource(direct), { url: discordGif, type: 'gif' });
+  assert.deepEqual(await resolveCaptionSource(direct), { url: discordPng, type: 'png' });
 
   const replied = {
     attachments: new Map(),
@@ -95,6 +99,38 @@ test('resolves direct, replied, then embedded media', async () => {
       }),
     }),
     { url: discordMp4, type: 'mp4' },
+  );
+});
+
+test('recognizes supported static image attachments and embeds', () => {
+  assert.deepEqual(
+    sourceFromAttachment({ url: discordPng, contentType: 'image/png' }),
+    { url: discordPng, type: 'png' },
+  );
+  assert.deepEqual(
+    sourceFromAttachment({ url: discordJpeg, contentType: 'image/jpeg' }),
+    { url: discordJpeg, type: 'jpg' },
+  );
+  assert.deepEqual(
+    sourceFromAttachment({
+      url: 'https://cdn.discordapp.com/attachments/1/2/no-extension',
+      contentType: 'image/webp; charset=binary',
+    }),
+    {
+      url: 'https://cdn.discordapp.com/attachments/1/2/no-extension',
+      type: 'webp',
+    },
+  );
+  assert.deepEqual(
+    sourceFromEmbed({ image: { proxyURL: discordWebp } }),
+    { url: discordWebp, type: 'webp' },
+  );
+  assert.equal(
+    sourceFromAttachment({
+      url: 'https://cdn.discordapp.com/attachments/1/2/vector.svg',
+      contentType: 'image/svg+xml',
+    }),
+    null,
   );
 });
 
@@ -171,7 +207,7 @@ test('cancels response bodies for rejected and oversized downloads', async (t) =
   await assert.rejects(statFile(streamed));
 });
 
-test('probe enforces duration and decoded dimensions', async () => {
+test('probe enforces animated duration and decoded dimensions', async () => {
   const runner = async () => ({
     stdout: JSON.stringify({
       streams: [{ codec_type: 'video', width: 640, height: 480 }],
@@ -201,6 +237,18 @@ test('probe enforces duration and decoded dimensions', async () => {
       }),
     })),
     /dimensions/,
+  );
+
+  const staticRunner = async () => ({
+    stdout: JSON.stringify({
+      streams: [{ codec_type: 'video', width: 800, height: 600 }],
+      format: {},
+    }),
+  });
+  await assert.rejects(probeMedia('input.gif', 'ffprobe', staticRunner), /20 seconds/);
+  assert.deepEqual(
+    await probeMedia('input.png', 'ffprobe', staticRunner, { allowStaticImage: true }),
+    { width: 800, height: 600, duration: null },
   );
 });
 
@@ -266,6 +314,41 @@ test('service retries a large render and removes its job directory', async (t) =
   assert.ok(renders[0].includes('-loop'));
   assert.match(renders[0][renders[0].indexOf('-filter_complex') + 1], /scale=640/);
   assert.match(renders[1][renders[1].indexOf('-filter_complex') + 1], /scale=480/);
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test('service accepts a static PNG and returns a GIF', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'caption-static-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  let probedInput;
+  let renderArgs;
+  const service = new CaptionService({
+    fontPath: 'font.ttf',
+    fetchImpl: async () => response('PNG'),
+    runner: async (command, args) => {
+      if (command === 'ffprobe') {
+        probedInput = args.at(-1);
+        return {
+          stdout: JSON.stringify({
+            streams: [{ codec_type: 'video', width: 320, height: 180 }],
+            format: {},
+          }),
+        };
+      }
+      renderArgs = args;
+      await writeFile(args.at(-1), 'GIF89a');
+      return { stdout: '', stderr: '' };
+    },
+    tmpDir: directory,
+  });
+
+  const result = await service.caption({ url: discordPng, type: 'png' }, 'hello');
+
+  assert.match(probedInput, /input\.png$/u);
+  assert.equal(result.buffer.toString(), 'GIF89a');
+  assert.equal(result.name, 'caption.gif');
+  assert.equal(result.contentType, 'image/gif');
+  assert.match(renderArgs.at(-1), /caption-640\.gif$/u);
   assert.deepEqual(await readdir(directory), []);
 });
 
@@ -395,16 +478,17 @@ test('service promptly removes cancelled jobs from the caption queue', async (t)
 
 test('slash and prefix handlers send caption results', async () => {
   const edits = [];
+  const calls = [];
   const service = {
     caption: async (source, text) => {
       assert.equal(text, 'hello');
-      assert.equal(source.url, discordGif);
+      calls.push(source);
       return { buffer: Buffer.from('gif'), name: 'caption.gif' };
     },
   };
   const interaction = {
     options: {
-      getAttachment: () => ({ url: discordGif, contentType: 'image/gif' }),
+      getAttachment: () => ({ url: discordPng, contentType: 'image/png' }),
       getString: () => 'hello',
     },
     deferReply: async () => edits.push('defer'),
@@ -413,6 +497,7 @@ test('slash and prefix handlers send caption results', async () => {
   await handleCaptionInteraction(interaction, service);
   assert.equal(edits[0], 'defer');
   assert.equal(edits[1].files[0].name, 'caption.gif');
+  assert.deepEqual(calls[0], { url: discordPng, type: 'png' });
 
   const events = [];
   const message = {
@@ -434,5 +519,6 @@ test('slash and prefix handlers send caption results', async () => {
   assert.equal(events[0], 'reply');
   assert.equal(events[1], 'fetch');
   assert.equal(events[2].files[0].name, 'caption.gif');
+  assert.deepEqual(calls[1], { url: discordGif, type: 'gif' });
   assert.equal(await handleCaptionMessage({ content: '!other' }, service), false);
 });

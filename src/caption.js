@@ -7,6 +7,16 @@ export const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const MAX_PIXELS = 16_000_000;
 const MAX_DURATION = 20;
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+const STATIC_IMAGE_TYPES = new Set(['png', 'jpg', 'webp']);
+const SUPPORTED_MEDIA_TYPES = new Set(['gif', 'mp4', ...STATIC_IMAGE_TYPES]);
+const MIME_MEDIA_TYPES = new Map([
+  ['image/gif', 'gif'],
+  ['video/mp4', 'mp4'],
+  ['image/png', 'png'],
+  ['image/jpeg', 'jpg'],
+  ['image/jpg', 'jpg'],
+  ['image/webp', 'webp'],
+]);
 
 export class CaptionError extends Error {
   constructor(code, message) {
@@ -31,16 +41,23 @@ const values = (collection) => {
   return Object.values(collection);
 };
 
+const normalizeMediaType = (value) => {
+  const type = String(value || '').toLowerCase();
+  return type === 'jpeg' ? 'jpg' : type;
+};
+
 const mediaType = (url, contentType = '', name = '') => {
   const mime = contentType.toLowerCase().split(';', 1)[0];
-  if (mime === 'image/gif') return 'gif';
-  if (mime === 'video/mp4') return 'mp4';
+  const mimeType = MIME_MEDIA_TYPES.get(mime);
+  if (mimeType) return mimeType;
 
   let path = `${name} ${url}`.toLowerCase();
   try {
     path = decodeURIComponent(path);
   } catch {}
-  return path.match(/\.(gif|mp4)(?:$|[\s/?#])/i)?.[1]?.toLowerCase() || null;
+  return normalizeMediaType(
+    path.match(/\.(gif|mp4|png|jpe?g|webp)(?:$|[\s/?#])/i)?.[1],
+  ) || null;
 };
 
 export function isAllowedDiscordUrl(value) {
@@ -121,7 +138,7 @@ export async function resolveCaptionSource(message, options = {}) {
 
   const embedded = firstEmbed(referenced);
   if (embedded) return embedded;
-  fail('source', 'Attach a GIF or reply to a GIF.');
+  fail('source', 'Attach a GIF, MP4, PNG, JPEG, or WebP image, or reply to one.');
 }
 
 const codePoints = (text) => [...text];
@@ -204,7 +221,9 @@ export async function downloadMedia(
     signal,
   } = {},
 ) {
-  if (!isAllowedDiscordUrl(value)) fail('url', 'Only Discord-hosted GIFs are supported.');
+  if (!isAllowedDiscordUrl(value)) {
+    fail('url', 'Only supported Discord-hosted images and GIFs are accepted.');
+  }
   requireActiveCaption(signal);
   const controller = new AbortController();
   let timedOut = false;
@@ -224,8 +243,8 @@ export async function downloadMedia(
         response = await fetchImpl(current, { redirect: 'manual', signal: controller.signal });
       } catch (error) {
         requireActiveCaption(signal);
-        if (timedOut) fail('download', 'GIF download timed out.');
-        fail('download', 'Could not download that GIF.');
+        if (timedOut) fail('download', 'Media download timed out.');
+        fail('download', 'Could not download that image or GIF.');
       }
       let consumed = false;
       try {
@@ -237,11 +256,11 @@ export async function downloadMedia(
           if (!isAllowedDiscordUrl(current)) fail('url', 'Media redirected outside Discord.');
           continue;
         }
-        if (!response.ok) fail('download', `GIF download failed (${response.status}).`);
+        if (!response.ok) fail('download', `Media download failed (${response.status}).`);
 
         const declared = Number(response.headers.get('content-length'));
         if (Number.isFinite(declared) && declared > maxBytes) {
-          fail('size', 'GIF must be 10 MiB or smaller.');
+          fail('size', 'Media must be 10 MiB or smaller.');
         }
 
         const file = await open(destination, 'wx');
@@ -250,7 +269,7 @@ export async function downloadMedia(
           for await (const chunkValue of bodyChunks(response.body)) {
             const chunk = Buffer.from(chunkValue);
             bytes += chunk.length;
-            if (bytes > maxBytes) fail('size', 'GIF must be 10 MiB or smaller.');
+            if (bytes > maxBytes) fail('size', 'Media must be 10 MiB or smaller.');
             await file.write(chunk);
           }
           consumed = true;
@@ -272,7 +291,7 @@ export async function downloadMedia(
   } catch (error) {
     requireActiveCaption(signal);
     if (timedOut && !(error instanceof CaptionError)) {
-      fail('download', 'GIF download timed out.');
+      fail('download', 'Media download timed out.');
     }
     throw error;
   } finally {
@@ -285,7 +304,7 @@ export async function probeMedia(
   file,
   ffprobePath,
   runner = runProcess,
-  { signal } = {},
+  { signal, allowStaticImage = false } = {},
 ) {
   requireActiveCaption(signal);
   let result;
@@ -305,7 +324,7 @@ export async function probeMedia(
     );
   } catch {
     requireActiveCaption(signal);
-    fail('probe', 'Could not read that GIF.');
+    fail('probe', 'Could not read that image or GIF.');
   }
   requireActiveCaption(signal);
 
@@ -313,20 +332,21 @@ export async function probeMedia(
   try {
     data = JSON.parse(result.stdout);
   } catch {
-    fail('probe', 'Could not read that GIF.');
+    fail('probe', 'Could not read that image or GIF.');
   }
   const video = data.streams?.find((stream) => stream.codec_type === 'video');
   const width = Number(video?.width);
   const height = Number(video?.height);
   const duration = Number(data.format?.duration);
   if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) {
-    fail('probe', 'Could not read that GIF.');
+    fail('probe', 'Could not read that image or GIF.');
   }
-  if (!Number.isFinite(duration) || duration <= 0 || duration > MAX_DURATION) {
-    fail('duration', 'GIF duration must be 20 seconds or shorter.');
+  const hasDuration = Number.isFinite(duration) && duration > 0;
+  if ((!hasDuration && !allowStaticImage) || (hasDuration && duration > MAX_DURATION)) {
+    fail('duration', 'Animated media must be 20 seconds or shorter.');
   }
-  if (width * height > MAX_PIXELS) fail('dimensions', 'GIF dimensions are too large.');
-  return { width, height, duration };
+  if (width * height > MAX_PIXELS) fail('dimensions', 'Media dimensions are too large.');
+  return { width, height, duration: hasDuration ? duration : null };
 }
 
 const filterPath = (path) =>
@@ -414,13 +434,20 @@ export class CaptionService {
 
   caption(source, text, { signal } = {}) {
     const normalized =
-      typeof source === 'string' ? { url: source, type: mediaType(source) } : source;
+      typeof source === 'string'
+        ? { url: source, type: mediaType(source) }
+        : { ...source, type: normalizeMediaType(source?.type) };
     if (
       !normalized?.url ||
-      !['gif', 'mp4'].includes(normalized.type) ||
+      !SUPPORTED_MEDIA_TYPES.has(normalized.type) ||
       !isAllowedDiscordUrl(normalized.url)
     ) {
-      return Promise.reject(new CaptionError('url', 'Only Discord-hosted GIFs are supported.'));
+      return Promise.reject(
+        new CaptionError(
+          'url',
+          'Only supported Discord-hosted images and GIFs are accepted.',
+        ),
+      );
     }
     const lines = wrapCaption(text);
     return this.queue.run(
@@ -447,6 +474,7 @@ export class CaptionService {
       });
       const media = await probeMedia(input, this.ffprobePath, this.runner, {
         signal,
+        allowStaticImage: STATIC_IMAGE_TYPES.has(source.type),
       });
 
       for (const [maxWidth, fps] of [
@@ -480,7 +508,7 @@ export class CaptionService {
           );
         } catch {
           requireActiveCaption(signal);
-          fail('render', 'Could not caption that GIF.');
+          fail('render', 'Could not caption that image or GIF.');
         }
         requireActiveCaption(signal);
         if ((await stat(output)).size <= MAX_MEDIA_BYTES) {
@@ -501,7 +529,7 @@ export class CaptionService {
 
 const resultFile = (result) => ({ attachment: result.buffer, name: result.name });
 const errorText = (error) =>
-  error instanceof CaptionError ? error.message : 'Could not caption that GIF.';
+  error instanceof CaptionError ? error.message : 'Could not caption that image or GIF.';
 
 export async function handleCaptionInteraction(
   interaction,
@@ -512,7 +540,7 @@ export async function handleCaptionInteraction(
   try {
     const attachment = interaction.options.getAttachment(attachmentOption, true);
     const source = sourceFromAttachment(attachment);
-    if (!source) fail('source', 'Attach a GIF or MP4 GIF.');
+    if (!source) fail('source', 'Attach a GIF, MP4, PNG, JPEG, or WebP image.');
     const result = await service.caption(source, interaction.options.getString(textOption, true));
     await interaction.editReply({ files: [resultFile(result)] });
   } catch (error) {

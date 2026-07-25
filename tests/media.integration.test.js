@@ -120,3 +120,71 @@ test(
     }
   },
 );
+
+test(
+  'installed FFmpeg converts a captioned static PNG to GIF',
+  { skip: process.env.RUN_MEDIA_TESTS !== '1' },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'death-by-bot-static-media-test-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const source = join(directory, 'source.png');
+    const output = join(directory, 'caption.gif');
+
+    await validateTools(paths);
+    await runProcess(paths.ffmpeg, [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=blue:size=320x180',
+      '-frames:v',
+      '1',
+      source,
+    ]);
+
+    const input = await readFile(source);
+    const service = new CaptionService({
+      ffmpegPath: paths.ffmpeg,
+      ffprobePath: paths.ffprobe,
+      fontPath: paths.font,
+      tmpDir: directory,
+      fetchImpl: async () =>
+        new Response(input, {
+          headers: {
+            'content-length': String(input.length),
+            'content-type': 'image/png',
+          },
+        }),
+    });
+    const result = await service.caption(
+      { url: 'https://cdn.discordapp.com/attachments/1/2/source.png', type: 'png' },
+      'STATIC IMAGE',
+    );
+    await writeFile(output, result.buffer);
+
+    assert.match(result.buffer.subarray(0, 6).toString('ascii'), /^GIF8[79]a$/);
+    assert.equal(result.name, 'caption.gif');
+    assert.equal(result.contentType, 'image/gif');
+    assert.ok(result.buffer.length <= MAX_MEDIA_BYTES);
+
+    const frames = await runProcess(paths.ffprobe, [
+      '-v',
+      'error',
+      '-count_frames',
+      '-select_streams',
+      'v:0',
+      '-show_entries',
+      'stream=width,height,nb_read_frames',
+      '-of',
+      'json',
+      output,
+    ]);
+    const video = JSON.parse(frames.stdout).streams?.[0];
+    assert.equal(Number(video?.width), 320);
+    assert.ok(Number(video?.height) > 180);
+    assert.ok(Number(video?.nb_read_frames) >= 1);
+  },
+);

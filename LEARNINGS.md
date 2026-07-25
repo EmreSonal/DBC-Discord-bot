@@ -10,6 +10,7 @@
 - When new global commands appear in Discord's API and Web client but not Desktop, treat it as a Desktop command-cache issue; do not redeploy or rewrite working commands blindly.
 - Ogg Opus resources can be sent to Discord voice without adding a native Opus encoder dependency.
 - FFmpeg `drawtext` needs a full-panel `boxw`/`boxh` plus `text_align=C+M` to center each line; centering `text_w` only centers the multiline block while leaving shorter lines left-aligned.
+- FFprobe may omit duration for static images; allow that only for recognized static input types while retaining the duration limit for animated media.
 - On Windows, use `npm.cmd` when PowerShell execution policy blocks `npm.ps1`.
 - Keep temporary media bounded and clean it in success, failure, startup, and shutdown paths.
 - Cancel abandoned media response bodies and remove aborted caption jobs from the pending queue promptly.

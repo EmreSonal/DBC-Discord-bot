@@ -25,7 +25,7 @@ const ACTION_CUES = Object.freeze({
   leave_voice:
     /(?:^\s*(?:<@!?\d+>\s*)?(?:please\s+)?(?:leave|disconnect)\s*[.!]?\s*$)|(?:\b(?:leave|disconnect)\b[\s\S]{0,30}\b(?:voice|channel|call)\b)/iu,
   caption_gif:
-    /(?:\bcaption\s+(?:this|the|my|attached|gif)\b)|(?:\b(?:add|create|make|put)\b[\s\S]{0,30}\bcaption\b)/iu,
+    /(?:\bcaption\s+(?:this|the|my|attached|gif|image|photo|picture)\b)|(?:\b(?:add|create|make|put)\b[\s\S]{0,30}\bcaption\b)/iu,
   check_latency: /\b(?:ping|latency)\b/iu,
   send_help:
     /(?:^\s*(?:<@!?\d+>\s*)?(?:please\s+)?help\s*[.!]?\s*$)|(?:\b(?:show|send|list|dm)\b[\s\S]{0,30}\b(?:commands?|command list|help)\b)|(?:\b(?:bot commands?|help menu)\b)/iu,
@@ -148,7 +148,7 @@ export const AI_TOOLS = Object.freeze([
   functionTool('leave_voice', 'Leave the current voice channel.'),
   functionTool(
     'caption_gif',
-    'Caption a GIF attached to or replied to by the current message.',
+    'Caption an image or GIF attached to or replied to by the current message. The result is a GIF.',
     { text: { type: 'string', description: 'Caption text, at most 200 characters.' } },
     ['text'],
   ),
