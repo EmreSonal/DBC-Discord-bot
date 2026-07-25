@@ -13,7 +13,7 @@
 - `npm run setup` installs validated yt-dlp, FFmpeg, and FFprobe binaries under `.tools/bin`.
 - YouTube audio uses a bot-wide 10-track LRU cache at `%TEMP%\death-by-bot\youtube`; startup and shutdown clear it.
 - SoundCloud playback streams directly through FFmpeg instead of entering the YouTube cache.
-- Caption inputs must be Discord-hosted GIF/MP4 media, at most 10 MiB, 20 seconds, and 16 megapixels.
+- Caption inputs may be Discord-hosted GIF/MP4 media or static PNG/JPEG/WebP images; inputs stay bounded to 10 MiB and 16 megapixels, animated media to 20 seconds, and output is always GIF.
 - Caption panel text is centered line-by-line, including multiline captions with uneven line lengths.
 - Administrators select one AI channel per guild with `/ai-channel` or its text form; it persists in `.data/ai-channels.json`.
 - AI chat prefers `moonshotai/kimi-k2.6` and automatically falls back to `mistralai/mistral-small-4-119b-2603` when NVIDIA returns model-unavailable; it remains disabled safely when `NVIDIA_API_KEY` is absent.

@@ -184,7 +184,7 @@ async function handleSlashCommand(interaction) {
         break;
       case 'caption':
         if (!interaction.appPermissions?.has(PermissionFlagsBits.AttachFiles)) {
-          throw new CommandError('I need Attach Files permission to caption GIFs.');
+          throw new CommandError('I need Attach Files permission to caption images.');
         }
         await handleCaptionInteraction(interaction, captions, {
           onError: (error) => logUnexpected('Caption command failed', error),
@@ -512,7 +512,7 @@ function requireActiveAiAction(signal) {
 function requireAttachFiles(message) {
   const me = message.guild.members.me;
   if (!me || !message.channel.permissionsFor(me)?.has(PermissionFlagsBits.AttachFiles)) {
-    throw new CommandError('I need Attach Files permission to caption GIFs.');
+    throw new CommandError('I need Attach Files permission to caption images.');
   }
 }
 
