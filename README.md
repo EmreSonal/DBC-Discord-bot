@@ -1,6 +1,6 @@
 # death-by-bot
 
-A small Discord music and image caption bot.
+A small Discord music, image caption, and polling bot.
 
 ## Setup
 
@@ -18,15 +18,16 @@ is preferred. If NVIDIA cannot route Kimi for the account, the bot automatically
 uses [Mistral Small 4](https://build.nvidia.com/mistralai/mistral-small-4-119b-2603),
 which supports the same chat, coding, image, and tool-calling workflow. In the
 Discord Developer Portal, enable Message Content Intent. Invite the bot with
-View Channels, Send Messages, Attach Files, Read Message History, Connect, and
-Speak permissions.
+View Channels, Send Messages, Send Polls, Attach Files, Read Message History,
+Connect, and Speak permissions.
 
-[Invite death-by-bot](https://discord.com/oauth2/authorize?client_id=1528389493340635166&scope=bot%20applications.commands&permissions=3247104)
+[Invite death-by-bot](https://discord.com/oauth2/authorize?client_id=1528389493340635166&scope=bot%20applications.commands&permissions=562949956668416)
 
 Use the complete link above. A bare `authorize?client_id=...` link relies on the
 Developer Portal defaults and will not add the bot unless **Installation →
 Default Install Settings → Guild Install** includes both `bot` and
-`applications.commands` with permission value `3247104`.
+`applications.commands` with permission value `562949956668416`. Existing bot
+roles must also be granted **Send Polls** in the server or channel permissions.
 
 ```powershell
 npm.cmd run deploy
@@ -38,16 +39,20 @@ start the bot.
 
 ## Commands
 
-Every command has a slash and text form. The text prefix defaults to `!` and is
-stored per server in `.data/prefixes.json`.
+Most commands have a slash and text form. The text prefix defaults to `!` and
+is stored per server in `.data/prefixes.json`. Poll creation is slash-only.
 
 - `/play`, `!play <youtube|soundcloud> <query>`
 - `/search`, `!search <youtube|soundcloud> <query>`
 - `/queue`, `/skip`, `/stop`, `/leave` and their `!` forms
 - `/caption`, or `!caption <text>` with a PNG, JPEG, WebP, GIF, or MP4 attachment/reply
+- `/poll` with a question, 2–10 options, optional duration, and optional multi-select
 - `/prefix`, `/ai-channel`, `/ping`, `/help` and their `!` forms
 
 `/search` and `!search` return five results for the requester to choose from.
+`/poll` creates a native Discord poll and defaults to 24 hours and one choice
+per voter. Both the member creating it and the bot need **Send Polls**
+permission in that channel.
 Static caption inputs are converted to GIF output after the caption is added.
 The prefix and AI-channel commands require Administrator permission. `/help`
 and `!help` DM the full command list.
@@ -62,10 +67,10 @@ location.
 
 In that channel, the AI assistant can answer questions, understand supported
 attached images, search the web, format code with Discord Markdown, and perform
-every bot command from natural-language requests. Administrator checks still
-apply to prefix and AI-channel changes. It replies selectively, so ordinary
-conversation not directed at the bot may receive no response. Slash and prefix
-commands continue to work normally.
+the shared slash/text bot commands from natural-language requests.
+Administrator checks still apply to prefix and AI-channel changes. It replies
+selectively, so ordinary conversation not directed at the bot may receive no
+response. Slash and prefix commands continue to work normally.
 
 Every eligible non-command message, replied-to text, supported Discord-hosted
 JPEG/PNG/WebP URL, and recent in-memory text history in that channel is sent to

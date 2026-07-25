@@ -2,7 +2,7 @@
   "name": "death-by-bot",
   "version": "1.0.0",
   "private": true,
-  "description": "Discord music and image caption bot.",
+  "description": "Discord music, image caption, and poll bot.",
   "type": "module",
   "main": "src/index.js",
   "scripts": {

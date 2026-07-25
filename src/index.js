@@ -33,6 +33,7 @@ import {
   NvidiaClient,
 } from './nvidia.js';
 import { PrefixStore } from './prefix.js';
+import { handlePollInteraction, PollError } from './poll.js';
 import { validateTools } from './process.js';
 
 const token = requireEnv('DISCORD_TOKEN');
@@ -189,6 +190,9 @@ async function handleSlashCommand(interaction) {
         await handleCaptionInteraction(interaction, captions, {
           onError: (error) => logUnexpected('Caption command failed', error),
         });
+        break;
+      case 'poll':
+        await handlePollInteraction(interaction);
         break;
       case 'prefix': {
         requireAdministrator(interaction.memberPermissions);
@@ -705,6 +709,7 @@ function userError(error) {
   if (
     error instanceof MusicError ||
     error instanceof CaptionError ||
+    error instanceof PollError ||
     error instanceof CommandError
   ) {
     return error.message;
@@ -716,7 +721,8 @@ function logUnexpected(label, error) {
   if (
     !(error instanceof MusicError) &&
     !(error instanceof CommandError) &&
-    !(error instanceof CaptionError)
+    !(error instanceof CaptionError) &&
+    !(error instanceof PollError)
   ) {
     console.error(`${label}:`, error);
   }
