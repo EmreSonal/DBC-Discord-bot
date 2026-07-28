@@ -34,6 +34,9 @@ npm.cmd run deploy
 npm.cmd start
 ```
 
+Deployment replaces the global command list and removes guild-scoped commands
+left behind by older projects that used the same Discord application.
+
 After setup and command deployment, you can also double-click `run.bat` to
 start the bot.
 

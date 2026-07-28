@@ -1,6 +1,7 @@
 # Project learnings
 
 - Use the yt-dlp nightly channel: the stable build previously failed SoundCloud extraction after an upstream site change.
+- Discord global and guild application-command scopes are independent; replacing the global list does not remove stale guild commands, so clear each guild command manager explicitly.
 - Pass media arguments as arrays with `shell: false`; never interpolate user input into a command string.
 - Keep raw yt-dlp/FFmpeg errors and signed media URLs out of Discord responses; translate known failures into useful reasons.
 - With yt-dlp `--ignore-errors`, retain stderr even on exit code zero so an empty result can still be classified without exposing the raw output.
