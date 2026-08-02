@@ -20,6 +20,7 @@ test('registers the expected guild commands', () => {
       'stop',
       'leave',
       'caption',
+      'poll',
       'prefix',
       'ai-channel',
       'ping',
@@ -34,6 +35,7 @@ test('commands expose required inputs and permissions', () => {
   const play = data.find(({ name }) => name === 'play');
   const search = data.find(({ name }) => name === 'search');
   const caption = data.find(({ name }) => name === 'caption');
+  const poll = data.find(({ name }) => name === 'poll');
   const prefix = data.find(({ name }) => name === 'prefix');
   const aiChannel = data.find(({ name }) => name === 'ai-channel');
 
@@ -48,6 +50,17 @@ test('commands expose required inputs and permissions', () => {
     caption.options.find(({ name }) => name === 'gif').description,
     /Image, GIF, or MP4/u,
   );
+  assert.equal(poll.options.find(({ name }) => name === 'question').required, true);
+  assert.equal(poll.options.find(({ name }) => name === 'question').max_length, 300);
+  const pollOptions = poll.options.filter(({ name }) => name.startsWith('option-'));
+  assert.equal(pollOptions.length, 10);
+  assert.equal(pollOptions[0].required, true);
+  assert.equal(pollOptions[1].required, true);
+  assert.ok(pollOptions.slice(2).every(({ required }) => required === false));
+  assert.ok(pollOptions.every(({ max_length: maxLength }) => maxLength === 55));
+  assert.equal(poll.options.find(({ name }) => name === 'duration').required, false);
+  assert.equal(poll.options.find(({ name }) => name === 'multiple').required, false);
+  assert.notEqual(poll.default_member_permissions, undefined);
   assert.equal(prefix.options.find(({ name }) => name === 'prefix').required, true);
   assert.notEqual(prefix.default_member_permissions, undefined);
   assert.notEqual(aiChannel.default_member_permissions, undefined);
@@ -65,14 +78,19 @@ test('commands expose required inputs and permissions', () => {
   );
 });
 
-test('prefix metadata covers every slash command', () => {
+test('prefix metadata covers every non-slash-only command', () => {
+  const slashOnlyNames = new Set(
+    commandHelp.filter(({ slashOnly }) => slashOnly).map(({ name }) => name),
+  );
   assert.deepEqual(
-    commandHelp.map(({ name }) => name),
-    commands.map((command) => command.name),
+    commandHelp.filter(({ slashOnly }) => !slashOnly).map(({ name }) => name),
+    commands
+      .map((command) => command.name)
+      .filter((name) => !slashOnlyNames.has(name)),
   );
 });
 
-test('AI actions cover every slash and prefix command', () => {
+test('AI actions cover every shared slash and prefix command', () => {
   const actionNames = AI_TOOLS
     .map((tool) => tool.function.name)
     .filter((name) => name !== 'web_search');
@@ -89,7 +107,10 @@ test('AI actions cover every slash and prefix command', () => {
     'change_prefix',
     'configure_ai_channel',
   ]);
-  assert.equal(actionNames.length, commands.length);
+  assert.equal(
+    actionNames.length,
+    commands.filter(({ name }) => name !== 'poll').length,
+  );
 });
 
 test('parses custom-prefix commands and preserves argument text', () => {
@@ -102,12 +123,16 @@ test('parses custom-prefix commands and preserves argument text', () => {
   assert.equal(parsePrefixCommand('!queue', '??'), null);
   assert.equal(parsePrefixCommand('??', '??'), null);
   assert.equal(parsePrefixCommand('??unknown', '??').definition, null);
+  assert.equal(parsePrefixCommand('??poll', '??').definition, null);
 });
 
 test('formats slash and prefix help from shared metadata', () => {
   const help = formatCommandHelp('$');
-  for (const { name } of commandHelp) {
+  for (const { name, slashOnly } of commandHelp) {
+    if (slashOnly) continue;
     assert.match(help, new RegExp(`/${name} · \\$${name}`));
   }
+  assert.match(help, /\/poll <question>/u);
+  assert.doesNotMatch(help, /\$poll/u);
   assert.match(formatCommandHelp('`'), /\\`play/u);
 });

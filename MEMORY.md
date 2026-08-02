@@ -1,14 +1,16 @@
 # Project memory
 
 - The bot is an ECMAScript-module Node.js project targeting Node 24.17 or newer.
+- `npm run deploy` clears obsolete guild-scoped application commands before replacing the bot's global command list.
+- `run.bat` starts the bot from the project root through the existing `npm start` script and pauses when startup fails.
 - Runtime dependencies are intentionally limited to `discord.js` and `@discordjs/voice`.
-- Command behavior should stay consistent between slash commands and the guild-configurable text prefix.
+- Command behavior should stay consistent between slash commands and the guild-configurable text prefix, except `/poll`, which is intentionally slash-only.
 - Guild prefixes default to `!` and persist in `.data/prefixes.json`; `/prefix` and its text form require Administrator.
 - Music search fetches up to 15 metadata candidates to return five valid provider-specific YouTube or SoundCloud choices; only the requester can select one.
 - Provider searches use metadata-only yt-dlp extraction so one unplayable or DRM result cannot abort the five-result list.
 - `MusicManager` emits per-guild track start/end events; the runtime uses them to show the most recently started active track in the bot activity.
 - Playback failures are translated into safe provider reasons for the requesting text channel.
-- The install link must request both `bot` and `applications.commands` with permission bitfield `3247104`.
+- The install link must request both `bot` and `applications.commands` with permission bitfield `562949956668416`, including Send Polls.
 - Message Content Intent is required for text commands and reply-based GIF captioning.
 - `npm run setup` installs validated yt-dlp, FFmpeg, and FFprobe binaries under `.tools/bin`.
 - YouTube audio uses a bot-wide 10-track LRU cache at `%TEMP%\death-by-bot\youtube`; startup and shutdown clear it.
@@ -19,11 +21,12 @@
 - AI chat prefers `moonshotai/kimi-k2.6` and automatically falls back to `mistralai/mistral-small-4-119b-2603` when NVIDIA returns model-unavailable; it remains disabled safely when `NVIDIA_API_KEY` is absent.
 - AI context is bounded and in memory only; supported multimodal inputs are up to four Discord-hosted JPEG/PNG/WebP images of at most 10 MiB each.
 - AI messages answered with `NO_REPLY` are not retained; direct questions, mentions, and replies retry once with an explicit direct-response instruction instead of remaining silent.
-- AI web queries use bounded DuckDuckGo HTML results, while natural-language tools cover every slash/prefix command and retain the same administrator checks.
+- AI web queries use bounded DuckDuckGo HTML results, while natural-language tools cover every shared slash/prefix command and retain the same administrator checks.
 - AI tool arguments must come from the current author message; negated actions are rejected, side effects are limited to one per message, at most four AI requests run globally, and each request has a 90-second overall deadline.
 - AI action arguments are authorized within the same action clause; messages addressed or replied to another user cannot trigger tools unless the bot is also mentioned.
 - Strong natural task requests receive typing, one clean retry, and visible provider errors, while a model-selected `NO_REPLY` for ordinary human conversation remains silent.
 - Natural music provider choices honor explicit exclusions such as `not from`, `avoid`, and `don't use`; quoted titles and unrelated nearby negation do not alter the provider.
-- The complete OAuth link must include `bot applications.commands` and permission value `3247104`; the current Developer Portal bare-link defaults omit the bot scope.
+- `/poll` creates native Discord polls with 2–10 options, a 24-hour default duration, optional duration choices up to 32 days, and optional multi-select; both the member and bot require Send Polls.
+- The complete OAuth link must include `bot applications.commands` and permission value `562949956668416`; the current Developer Portal bare-link defaults omit the bot scope.
 - The current AI feature batch passes automated, provider, and media checks, but a visible Discord message round trip is not yet confirmed and the Developer Portal default-install changes remain unsaved.
 - Standard tests run with `npm test`; real FFmpeg tests use `RUN_MEDIA_TESTS=1`, and network media tests use `RUN_LIVE_MEDIA_TESTS=1`.

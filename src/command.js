@@ -22,6 +22,50 @@ const providerOption = (required = false) => (option) =>
     )
     .setRequired(required);
 
+const pollCommand = guildCommand('poll', 'Create a poll with up to 10 options.')
+  .setDefaultMemberPermissions(PermissionFlagsBits.SendPolls)
+  .addStringOption((option) =>
+    option
+      .setName('question')
+      .setDescription('Question to ask.')
+      .setMinLength(1)
+      .setMaxLength(300)
+      .setRequired(true),
+  );
+
+for (let index = 1; index <= 10; index += 1) {
+  pollCommand.addStringOption((option) =>
+    option
+      .setName(`option-${index}`)
+      .setDescription(`Poll option ${index}.`)
+      .setMinLength(1)
+      .setMaxLength(55)
+      .setRequired(index <= 2),
+  );
+}
+
+pollCommand
+  .addIntegerOption((option) =>
+    option
+      .setName('duration')
+      .setDescription('Voting duration. Defaults to 24 hours.')
+      .addChoices(
+        { name: '1 hour', value: 1 },
+        { name: '6 hours', value: 6 },
+        { name: '12 hours', value: 12 },
+        { name: '1 day', value: 24 },
+        { name: '3 days', value: 72 },
+        { name: '1 week', value: 168 },
+        { name: '2 weeks', value: 336 },
+        { name: '32 days', value: 768 },
+      ),
+  )
+  .addBooleanOption((option) =>
+    option
+      .setName('multiple')
+      .setDescription('Allow voters to select multiple options.'),
+  );
+
 export const commands = [
   guildCommand('play', 'Play or queue music.')
     .addStringOption((option) =>
@@ -67,6 +111,7 @@ export const commands = [
         .setDescription('Image, GIF, or MP4 GIF to caption.')
         .setRequired(true),
     ),
+  pollCommand,
   guildCommand('prefix', 'Change this server’s command prefix.')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addStringOption((option) =>
@@ -115,6 +160,12 @@ export const commandHelp = Object.freeze([
     description: 'Add a caption above an image or animated GIF.',
   },
   {
+    name: 'poll',
+    usage: '<question> <2–10 options> [duration] [multiple]',
+    description: 'Create a native Discord poll. Slash command only.',
+    slashOnly: true,
+  },
+  {
     name: 'prefix',
     usage: '<new-prefix>',
     description: 'Change this server’s prefix. Administrators only.',
@@ -130,7 +181,11 @@ export const commandHelp = Object.freeze([
   { name: 'help', usage: '', description: 'DM this command list to you.' },
 ]);
 
-const helpByName = new Map(commandHelp.map((entry) => [entry.name, entry]));
+const helpByName = new Map(
+  commandHelp
+    .filter(({ slashOnly }) => !slashOnly)
+    .map((entry) => [entry.name, entry]),
+);
 
 export function parsePrefixCommand(content, prefix = '!') {
   if (typeof content !== 'string' || !content.startsWith(prefix)) return null;
@@ -153,9 +208,12 @@ export function parsePrefixCommand(content, prefix = '!') {
 export function formatCommandHelp(prefix = '!') {
   const textPrefix = escapeMarkdown(prefix);
   return commandHelp
-    .map(({ name, usage, description }) => {
+    .map(({ name, usage, description, slashOnly }) => {
       const suffix = usage ? ` ${usage}` : '';
-      return `/${name} · ${textPrefix}${name}${suffix}\n${description}`;
+      const invocation = slashOnly
+        ? `/${name}${suffix}`
+        : `/${name} · ${textPrefix}${name}${suffix}`;
+      return `${invocation}\n${description}`;
     })
     .join('\n\n');
 }
