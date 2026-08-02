@@ -14,6 +14,8 @@
 - FFprobe may omit duration for static images; allow that only for recognized static input types while retaining the duration limit for animated media.
 - On Windows, use `npm.cmd` when PowerShell execution policy blocks `npm.ps1`.
 - Resolve subprocess executable names from `process.platform`: Windows local/PATH tools use `.exe`, while Linux and macOS use extensionless names.
+- When staging Linux media tools from Windows, verify the publisher checksum, ELF architecture, and archived executable mode; perform the final execution check on Linux because Windows cannot run ELF binaries directly.
+- On Linux, checking that a local tool exists is not enough: files uploaded from Windows may lack the executable bit, so repair and verify local tool permissions before spawning them.
 - When one Windows batch file launches `npm.cmd`, use `call` so control returns and the launcher can preserve the exit code.
 - Native Discord poll replies use answer objects shaped as `{ text }`, camel-case `allowMultiselect`, hour-based duration, and the high-bit Send Polls permission.
 - Keep temporary media bounded and clean it in success, failure, startup, and shutdown paths.

@@ -1,6 +1,6 @@
 # Project memory
 
-- The bot is an ECMAScript-module Node.js project targeting Node 24.17 or newer.
+- The bot is an ECMAScript-module Node.js project targeting Node 24.7 or newer.
 - `npm run deploy` clears obsolete guild-scoped application commands before replacing the bot's global command list.
 - `run.bat` starts the bot from the project root through the existing `npm start` script and pauses when startup fails.
 - Runtime dependencies are intentionally limited to `discord.js` and `@discordjs/voice`.
@@ -14,6 +14,8 @@
 - Message Content Intent is required for text commands and reply-based GIF captioning.
 - `npm run setup` installs validated yt-dlp, FFmpeg, and FFprobe binaries under `.tools/bin`.
 - Media executable discovery uses `.exe` names on Windows and extensionless names on Linux/macOS; explicit path environment variables take precedence.
+- The local ignored `.tools/bin` contains extensionless x86_64 Linux FFmpeg and FFprobe static GPL builds alongside the Windows executables.
+- On PebbleHost/Linux, startup automatically repairs missing executable permissions on local yt-dlp, FFmpeg, and FFprobe paths before validating them.
 - YouTube audio uses a bot-wide 10-track LRU cache at `%TEMP%\death-by-bot\youtube`; startup and shutdown clear it.
 - SoundCloud playback streams directly through FFmpeg instead of entering the YouTube cache.
 - Caption inputs may be Discord-hosted GIF/MP4 media or static PNG/JPEG/WebP images; inputs stay bounded to 10 MiB and 16 megapixels, animated media to 20 seconds, and output is always GIF.

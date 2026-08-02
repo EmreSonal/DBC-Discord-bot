@@ -34,7 +34,7 @@ import {
 } from './nvidia.js';
 import { PrefixStore } from './prefix.js';
 import { handlePollInteraction, PollError } from './poll.js';
-import { validateTools } from './process.js';
+import { ensureToolExecutables, validateTools } from './process.js';
 
 const token = requireEnv('DISCORD_TOKEN');
 const client = new Client({
@@ -766,6 +766,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 }
 
 try {
+  await ensureToolExecutables(paths);
   const versions = await validateTools(paths);
   await Promise.all([music.init(), prefixes.load(), aiChannels.load()]);
   console.log(`Media tools: yt-dlp ${versions.ytDlp}; ${versions.ffmpeg}`);

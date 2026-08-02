@@ -1,4 +1,48 @@
 import { spawn } from 'node:child_process';
+import { constants } from 'node:fs';
+import { access, chmod } from 'node:fs/promises';
+
+const isFilePath = (command) => command.includes('/') || command.includes('\\');
+
+export async function ensureToolExecutables(
+  paths,
+  {
+    platform = process.platform,
+    accessFile = access,
+    chmodFile = chmod,
+  } = {},
+) {
+  if (platform === 'win32') return;
+
+  const tools = [
+    ['yt-dlp', paths.ytDlp],
+    ['FFmpeg', paths.ffmpeg],
+    ['FFprobe', paths.ffprobe],
+  ];
+
+  await Promise.all(
+    tools.map(async ([name, command]) => {
+      if (!isFilePath(command)) return;
+
+      try {
+        await accessFile(command, constants.X_OK);
+        return;
+      } catch (error) {
+        if (error?.code !== 'EACCES') return;
+      }
+
+      try {
+        await chmodFile(command, 0o755);
+        await accessFile(command, constants.X_OK);
+      } catch (error) {
+        throw new Error(
+          `${name} is not executable at ${command}, and its permissions could not be repaired automatically.`,
+          { cause: error },
+        );
+      }
+    }),
+  );
+}
 
 export function spawnProcess(command, args = [], options = {}) {
   return spawn(command, args, {

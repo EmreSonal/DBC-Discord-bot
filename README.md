@@ -4,7 +4,7 @@ A small Discord music, image caption, and polling bot.
 
 ## Setup
 
-Requires Node.js 24.17 or newer. The bundled automatic media-tool installer
+Requires Node.js 24.7 or newer. The bundled automatic media-tool installer
 requires Windows x64; Linux setup is described below.
 
 ```powershell
@@ -16,7 +16,9 @@ Copy-Item .env.example .env
 On Linux, install `yt-dlp`, `ffmpeg`, and `ffprobe` with the system package
 manager instead of running `npm run setup`, and set `FONT_PATH` to an installed
 bold TrueType font. Tool discovery uses `yt-dlp.exe` on Windows and `yt-dlp` on
-Linux; `YTDLP_PATH` can override either location.
+Linux; `YTDLP_PATH` can override either location. When a local Linux media tool
+was uploaded without executable permission, startup repairs that permission
+before validating the tool.
 
 Put the bot token in `.env`. To enable AI chat, also add an NVIDIA hosted API
 key as `NVIDIA_API_KEY`; [Kimi K2.6 on NVIDIA Build](https://build.nvidia.com/moonshotai/kimi-k2.6?nim=hosted)
