@@ -13,6 +13,7 @@
 - FFmpeg `drawtext` needs a full-panel `boxw`/`boxh` plus `text_align=C+M` to center each line; centering `text_w` only centers the multiline block while leaving shorter lines left-aligned.
 - FFprobe may omit duration for static images; allow that only for recognized static input types while retaining the duration limit for animated media.
 - On Windows, use `npm.cmd` when PowerShell execution policy blocks `npm.ps1`.
+- Resolve subprocess executable names from `process.platform`: Windows local/PATH tools use `.exe`, while Linux and macOS use extensionless names.
 - When one Windows batch file launches `npm.cmd`, use `call` so control returns and the launcher can preserve the exit code.
 - Native Discord poll replies use answer objects shaped as `{ text }`, camel-case `allowMultiselect`, hour-based duration, and the high-bit Send Polls permission.
 - Keep temporary media bounded and clean it in success, failure, startup, and shutdown paths.

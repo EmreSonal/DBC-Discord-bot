@@ -13,6 +13,7 @@
 - The install link must request both `bot` and `applications.commands` with permission bitfield `562949956668416`, including Send Polls.
 - Message Content Intent is required for text commands and reply-based GIF captioning.
 - `npm run setup` installs validated yt-dlp, FFmpeg, and FFprobe binaries under `.tools/bin`.
+- Media executable discovery uses `.exe` names on Windows and extensionless names on Linux/macOS; explicit path environment variables take precedence.
 - YouTube audio uses a bot-wide 10-track LRU cache at `%TEMP%\death-by-bot\youtube`; startup and shutdown clear it.
 - SoundCloud playback streams directly through FFmpeg instead of entering the YouTube cache.
 - Caption inputs may be Discord-hosted GIF/MP4 media or static PNG/JPEG/WebP images; inputs stay bounded to 10 MiB and 16 megapixels, animated media to 20 seconds, and output is always GIF.
