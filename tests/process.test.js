@@ -1,6 +1,46 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ensureToolExecutables, runProcess } from '../src/process.js';
+import { resolveFontPath } from '../src/config.js';
+import {
+  ensureToolExecutables,
+  runProcess,
+  validateCaptionFont,
+} from '../src/process.js';
+
+test('resolveFontPath selects an installed bold font for each platform', () => {
+  assert.equal(
+    resolveFontPath('', {
+      platform: 'linux',
+      exists: (path) => path.includes('liberation2'),
+    }),
+    '/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf',
+  );
+  assert.equal(
+    resolveFontPath('', {
+      platform: 'win32',
+      windowsDirectory: 'D:\\Windows',
+      exists: () => true,
+    }),
+    'D:\\Windows\\Fonts\\arialbd.ttf',
+  );
+  assert.equal(
+    resolveFontPath('/custom/Bold.ttf', { platform: 'linux', exists: () => false }),
+    '/custom/Bold.ttf',
+  );
+});
+
+test('validateCaptionFont rejects a missing font with setup guidance', async () => {
+  await assert.rejects(
+    validateCaptionFont('/missing/Bold.ttf', {
+      accessFile: async () => {
+        const error = new Error('Missing');
+        error.code = 'ENOENT';
+        throw error;
+      },
+    }),
+    /set FONT_PATH to its absolute path/,
+  );
+});
 
 test('ensureToolExecutables repairs a non-executable local Linux tool', async () => {
   let executable = false;

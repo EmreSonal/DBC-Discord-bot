@@ -44,6 +44,17 @@ export async function ensureToolExecutables(
   );
 }
 
+export async function validateCaptionFont(fontPath, { accessFile = access } = {}) {
+  try {
+    await accessFile(fontPath, constants.R_OK);
+  } catch (error) {
+    throw new Error(
+      `Caption font is missing or unreadable at ${fontPath}. Install a bold TTF/OTF font and set FONT_PATH to its absolute path.`,
+      { cause: error },
+    );
+  }
+}
+
 export function spawnProcess(command, args = [], options = {}) {
   return spawn(command, args, {
     windowsHide: true,
@@ -141,6 +152,7 @@ export async function validateTools(paths) {
     runProcess(paths.ffmpeg, ['-version'], { timeoutMs: 10_000 }),
     runProcess(paths.ffprobe, ['-version'], { timeoutMs: 10_000 }),
     runProcess(paths.ffmpeg, ['-hide_banner', '-filters'], { timeoutMs: 10_000 }),
+    validateCaptionFont(paths.font),
   ]);
 
   for (const name of ['drawtext', 'palettegen', 'paletteuse']) {

@@ -11,6 +11,7 @@
 - When new global commands appear in Discord's API and Web client but not Desktop, treat it as a Desktop command-cache issue; do not redeploy or rewrite working commands blindly.
 - Ogg Opus resources can be sent to Discord voice without adding a native Opus encoder dependency.
 - FFmpeg `drawtext` needs a full-panel `boxw`/`boxh` plus `text_align=C+M` to center each line; centering `text_w` only centers the multiline block while leaving shorter lines left-aligned.
+- FFmpeg `drawtext` may silently use a regular font through fontconfig when `fontfile` is missing; validate the bold font file before rendering instead of trusting a successful FFmpeg exit.
 - FFprobe may omit duration for static images; allow that only for recognized static input types while retaining the duration limit for animated media.
 - On Windows, use `npm.cmd` when PowerShell execution policy blocks `npm.ps1`.
 - Resolve subprocess executable names from `process.platform`: Windows local/PATH tools use `.exe`, while Linux and macOS use extensionless names.

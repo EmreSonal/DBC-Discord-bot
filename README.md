@@ -14,11 +14,16 @@ Copy-Item .env.example .env
 ```
 
 On Linux, install `yt-dlp`, `ffmpeg`, and `ffprobe` with the system package
-manager instead of running `npm run setup`, and set `FONT_PATH` to an installed
-bold TrueType font. Tool discovery uses `yt-dlp.exe` on Windows and `yt-dlp` on
-Linux; `YTDLP_PATH` can override either location. When a local Linux media tool
-was uploaded without executable permission, startup repairs that permission
-before validating the tool.
+manager instead of running `npm run setup`. The bot automatically finds common
+DejaVu Sans, Liberation Sans, and Noto Sans bold-font installations. Otherwise,
+set `FONT_PATH` to the absolute path of an installed bold TTF/OTF file; on
+Debian/Ubuntu, install `fonts-dejavu-core` and use
+`/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf`. Startup rejects a
+missing font instead of letting FFmpeg silently substitute a regular font.
+Tool discovery uses `yt-dlp.exe` on Windows and `yt-dlp` on Linux;
+`YTDLP_PATH` can override either location. When a local Linux media tool was
+uploaded without executable permission, startup repairs that permission before
+validating the tool.
 
 Put the bot token in `.env`. To enable AI chat, also add an NVIDIA hosted API
 key as `NVIDIA_API_KEY`; [Kimi K2.6 on NVIDIA Build](https://build.nvidia.com/moonshotai/kimi-k2.6?nim=hosted)
