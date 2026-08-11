@@ -111,6 +111,13 @@ export const commands = [
         .setDescription('Image, GIF, or MP4 GIF to caption.')
         .setRequired(true),
     ),
+  guildCommand('speechbubble', 'Cut a transparent speech bubble into an image or GIF.')
+    .addAttachmentOption((option) =>
+      option
+        .setName('image')
+        .setDescription('Image, GIF, or MP4 to turn into a speech-bubble GIF.')
+        .setRequired(true),
+    ),
   pollCommand,
   guildCommand('prefix', 'Change this server’s command prefix.')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
@@ -158,6 +165,11 @@ export const commandHelp = Object.freeze([
     name: 'caption',
     usage: '<text> + image/GIF attachment or reply',
     description: 'Add a caption above an image or animated GIF.',
+  },
+  {
+    name: 'speechbubble',
+    usage: '+ image/GIF attachment or reply',
+    description: 'Cut a transparent speech bubble into an image or animated GIF.',
   },
   {
     name: 'poll',

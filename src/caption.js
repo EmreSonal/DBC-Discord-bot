@@ -421,6 +421,7 @@ export class CaptionService {
     fetchImpl = globalThis.fetch,
     runner = runProcess,
     tmpDir = tmpdir(),
+    queue = new CaptionQueue(),
   } = {}) {
     if (!fontPath) fail('font', 'A caption font is required.');
     this.ffmpegPath = ffmpegPath;
@@ -429,7 +430,7 @@ export class CaptionService {
     this.fetchImpl = fetchImpl;
     this.runner = runner;
     this.tmpDir = tmpDir;
-    this.queue = new CaptionQueue();
+    this.queue = queue;
   }
 
   caption(source, text, { signal } = {}) {

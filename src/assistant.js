@@ -26,6 +26,8 @@ const ACTION_CUES = Object.freeze({
     /(?:^\s*(?:<@!?\d+>\s*)?(?:please\s+)?(?:leave|disconnect)\s*[.!]?\s*$)|(?:\b(?:leave|disconnect)\b[\s\S]{0,30}\b(?:voice|channel|call)\b)/iu,
   caption_gif:
     /(?:\bcaption\s+(?:this|the|my|attached|gif|image|photo|picture)\b)|(?:\b(?:add|create|make|put)\b[\s\S]{0,30}\bcaption\b)/iu,
+  speech_bubble_gif:
+    /(?:\b(?:make|create|convert|turn)\b[\s\S]{0,45}\b(?:speech|text)\s*-?\s*bubble\b)|(?:\b(?:speech|text)\s*-?\s*bubble\b[\s\S]{0,30}\b(?:this|attached|gif|image|photo|picture)\b)/iu,
   check_latency: /\b(?:ping|latency)\b/iu,
   send_help:
     /(?:^\s*(?:<@!?\d+>\s*)?(?:please\s+)?help\s*[.!]?\s*$)|(?:\b(?:show|send|list|dm)\b[\s\S]{0,30}\b(?:commands?|command list|help)\b)|(?:\b(?:bot commands?|help menu)\b)/iu,
@@ -49,6 +51,8 @@ const NEGATED_ACTIONS = Object.freeze({
     /\b(?:do not|don(?:'|\u2019)?t|never)\s+(?:please\s+)?(?:leave|disconnect)\b/iu,
   caption_gif:
     /\b(?:do not|don(?:'|\u2019)?t|never)\s+(?:please\s+)?(?:caption|(?:add|create|make|put)\b[\s\S]{0,20}\bcaption)\b/iu,
+  speech_bubble_gif:
+    /\b(?:do not|don(?:'|\u2019)?t|never)\b[\s\S]{0,30}\b(?:speech|text)\s*-?\s*bubble\b/iu,
   check_latency:
     /(?:\b(?:do not|don(?:'|\u2019)?t|never)\s+(?:please\s+)?ping\b)|(?:\b(?:do not|don(?:'|\u2019)?t|never)\s+(?:please\s+)?(?:check|show)\b[\s\S]{0,15}\blatency\b)/iu,
   send_help:
@@ -67,6 +71,8 @@ const ACTION_VERBS = Object.freeze({
   stop_playback: '(?:stop|clear|end)',
   leave_voice: '(?:leave|disconnect)',
   caption_gif: '(?:caption|add\\s+a\\s+caption)',
+  speech_bubble_gif:
+    '(?:(?:make|create|convert|turn)[^.!?;\\r\\n]{0,45}(?:speech|text)\\s*-?\\s*bubble)',
   check_latency: '(?:ping|check\\s+latency)',
   send_help: '(?:help|send|show|list|dm)',
   change_prefix: '(?:change|set|switch|update)',
@@ -88,12 +94,13 @@ const SIDE_EFFECT_ACTIONS = new Set([
   'stop_playback',
   'leave_voice',
   'caption_gif',
+  'speech_bubble_gif',
   'send_help',
   'change_prefix',
   'configure_ai_channel',
 ]);
 const TASK_CUE =
-  /^\s*(?:(?:can|could|would|will)\s+you\b|(?:please\s+)?(?:caption|create|disconnect|explain|find|help|leave|make|ping|play|queue|search|show|skip|stop|tell\s+me|write)\b)/iu;
+  /^\s*(?:(?:can|could|would|will)\s+you\b|(?:please\s+)?(?:caption|convert|create|disconnect|explain|find|help|leave|make|ping|play|queue|search|show|skip|stop|tell\s+me|turn|write)\b)/iu;
 const QUESTION_CUE = /^\s*(?:who|what|when|where|why|how|which)\b/iu;
 const MAX_AI_IMAGE_BYTES = 10 * 1024 * 1024;
 
@@ -151,6 +158,10 @@ export const AI_TOOLS = Object.freeze([
     'Caption an image or GIF attached to or replied to by the current message. The result is a GIF.',
     { text: { type: 'string', description: 'Caption text, at most 200 characters.' } },
     ['text'],
+  ),
+  functionTool(
+    'speech_bubble_gif',
+    'Cut a transparent speech-bubble shape into the top of an image or animated GIF attached to or replied to by the current message. The result is a GIF.',
   ),
   functionTool('check_latency', 'Show the Discord gateway latency.'),
   functionTool('send_help', 'DM the command list to the current user.'),
@@ -553,7 +564,7 @@ function actionRequestText(name, args, text) {
   if (!cue) return text;
   const rawClauses = String(text || '')
     .split(
-      /[\r\n]+|[;.!?]+(?=\s|$)|,\s*(?=(?:and\s+then|but|then)\b)|\b(?:and\s+then|then)\b|\s+and\s+(?=(?:caption|change|describe|disconnect|explain|find|leave|play|queue|search|set|show|skip|stop|tell|write)\b)/iu,
+      /[\r\n]+|[;.!?]+(?=\s|$)|,\s*(?=(?:and\s+then|but|then)\b)|\b(?:and\s+then|then)\b|\s+and\s+(?=(?:caption|change|convert|create|describe|disconnect|explain|find|leave|make|play|queue|search|set|show|skip|stop|tell|turn|write)\b)/iu,
     )
     .map((clause) => clause.trim())
     .filter(Boolean);
