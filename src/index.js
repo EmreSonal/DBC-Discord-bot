@@ -15,6 +15,7 @@ import { AiChannelStore } from './ai-config.js';
 import { DiscordAssistant } from './assistant.js';
 import {
   CaptionError,
+  CaptionQueue,
   CaptionService,
   handleCaptionInteraction,
   handleCaptionMessage,
@@ -35,6 +36,12 @@ import {
 import { PrefixStore } from './prefix.js';
 import { handlePollInteraction, PollError } from './poll.js';
 import { ensureToolExecutables, validateTools } from './process.js';
+import {
+  handleSpeechBubbleInteraction,
+  handleSpeechBubbleMessage,
+  SpeechBubbleError,
+  SpeechBubbleService,
+} from './speech-bubble.js';
 
 const token = requireEnv('DISCORD_TOKEN');
 const client = new Client({
@@ -80,10 +87,17 @@ const music = new MusicManager({
     }
   },
 });
+const mediaQueue = new CaptionQueue();
 const captions = new CaptionService({
   ffmpegPath: paths.ffmpeg,
   ffprobePath: paths.ffprobe,
   fontPath: paths.font,
+  queue: mediaQueue,
+});
+const speechBubbles = new SpeechBubbleService({
+  ffmpegPath: paths.ffmpeg,
+  ffprobePath: paths.ffprobe,
+  queue: mediaQueue,
 });
 const assistant = new DiscordAssistant({
   nvidia,
@@ -191,6 +205,14 @@ async function handleSlashCommand(interaction) {
           onError: (error) => logUnexpected('Caption command failed', error),
         });
         break;
+      case 'speechbubble':
+        if (!interaction.appPermissions?.has(PermissionFlagsBits.AttachFiles)) {
+          throw new CommandError('I need Attach Files permission to create GIFs.');
+        }
+        await handleSpeechBubbleInteraction(interaction, speechBubbles, {
+          onError: (error) => logUnexpected('Speech-bubble command failed', error),
+        });
+        break;
       case 'poll':
         await handlePollInteraction(interaction);
         break;
@@ -274,6 +296,12 @@ async function handlePrefixCommand(message, command, prefix) {
         onError: (error) => logUnexpected('Caption command failed', error),
       });
       break;
+    case 'speechbubble':
+      requireAttachFiles(message);
+      await handleSpeechBubbleMessage(message, speechBubbles, {
+        onError: (error) => logUnexpected('Speech-bubble command failed', error),
+      });
+      break;
     case 'prefix':
       requireAdministrator(message.member.permissions);
       await setPrefix(message.guild.id, command.argumentText);
@@ -354,6 +382,18 @@ async function executeAiAction({ name, arguments: args }, message, { signal } = 
           allowedMentions: { parse: [], repliedUser: false },
         });
         return { ok: true, message: 'Posted the captioned GIF.' };
+      }
+      case 'speech_bubble_gif': {
+        requireAttachFiles(message);
+        const source = await resolveCaptionSource(message);
+        const result = await speechBubbles.create(source, { signal });
+        requireActiveAiAction(signal);
+        await message.reply({
+          content: 'Speech-bubble GIF created.',
+          files: [{ attachment: result.buffer, name: result.name }],
+          allowedMentions: { parse: [], repliedUser: false },
+        });
+        return { ok: true, message: 'Posted the speech-bubble GIF.' };
       }
       case 'check_latency':
         return {
@@ -516,7 +556,7 @@ function requireActiveAiAction(signal) {
 function requireAttachFiles(message) {
   const me = message.guild.members.me;
   if (!me || !message.channel.permissionsFor(me)?.has(PermissionFlagsBits.AttachFiles)) {
-    throw new CommandError('I need Attach Files permission to caption images.');
+    throw new CommandError('I need Attach Files permission to create image results.');
   }
 }
 
@@ -709,6 +749,7 @@ function userError(error) {
   if (
     error instanceof MusicError ||
     error instanceof CaptionError ||
+    error instanceof SpeechBubbleError ||
     error instanceof PollError ||
     error instanceof CommandError
   ) {
@@ -722,6 +763,7 @@ function logUnexpected(label, error) {
     !(error instanceof MusicError) &&
     !(error instanceof CommandError) &&
     !(error instanceof CaptionError) &&
+    !(error instanceof SpeechBubbleError) &&
     !(error instanceof PollError)
   ) {
     console.error(`${label}:`, error);

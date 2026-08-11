@@ -62,6 +62,7 @@ is stored per server in `.data/prefixes.json`. Poll creation is slash-only.
 - `/search`, `!search <youtube|soundcloud> <query>`
 - `/queue`, `/skip`, `/stop`, `/leave` and their `!` forms
 - `/caption`, or `!caption <text>` with a PNG, JPEG, WebP, GIF, or MP4 attachment/reply
+- `/speechbubble`, or `!speechbubble` with a PNG, JPEG, WebP, GIF, or MP4 attachment/reply
 - `/poll` with a question, 2–10 options, optional duration, and optional multi-select
 - `/prefix`, `/ai-channel`, `/ping`, `/help` and their `!` forms
 
@@ -70,6 +71,8 @@ is stored per server in `.data/prefixes.json`. Poll creation is slash-only.
 per voter. Both the member creating it and the bot need **Send Polls**
 permission in that channel.
 Static caption inputs are converted to GIF output after the caption is added.
+Speech-bubble output is always a GIF: a wide bubble and downward tail are cut
+out of the top as real transparency, while animated inputs remain animated.
 The prefix and AI-channel commands require Administrator permission. `/help`
 and `!help` DM the full command list.
 

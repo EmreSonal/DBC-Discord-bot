@@ -698,6 +698,14 @@ test('binds provider and AI enablement choices to the current message', async ()
       },
       true,
     ],
+    [
+      'Turn this attached image into a speech bubble GIF.',
+      {
+        name: 'speech_bubble_gif',
+        arguments: {},
+      },
+      true,
+    ],
   ];
 
   for (const [content, request, expected] of cases) {
@@ -733,6 +741,10 @@ test('rejects negated action synonyms', async () => {
     [
       "Don't add a caption saying hello.",
       { name: 'caption_gif', arguments: { text: 'hello' } },
+    ],
+    [
+      "Don't turn this into a speech bubble GIF.",
+      { name: 'speech_bubble_gif', arguments: {} },
     ],
     [
       "Don't enable the AI channel.",

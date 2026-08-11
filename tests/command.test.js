@@ -20,6 +20,7 @@ test('registers the expected guild commands', () => {
       'stop',
       'leave',
       'caption',
+      'speechbubble',
       'poll',
       'prefix',
       'ai-channel',
@@ -35,6 +36,7 @@ test('commands expose required inputs and permissions', () => {
   const play = data.find(({ name }) => name === 'play');
   const search = data.find(({ name }) => name === 'search');
   const caption = data.find(({ name }) => name === 'caption');
+  const speechBubble = data.find(({ name }) => name === 'speechbubble');
   const poll = data.find(({ name }) => name === 'poll');
   const prefix = data.find(({ name }) => name === 'prefix');
   const aiChannel = data.find(({ name }) => name === 'ai-channel');
@@ -48,6 +50,15 @@ test('commands expose required inputs and permissions', () => {
   assert.match(caption.description, /image or animated GIF/u);
   assert.match(
     caption.options.find(({ name }) => name === 'gif').description,
+    /Image, GIF, or MP4/u,
+  );
+  assert.equal(
+    speechBubble.options.find(({ name }) => name === 'image').required,
+    true,
+  );
+  assert.match(speechBubble.description, /transparent speech bubble/u);
+  assert.match(
+    speechBubble.options.find(({ name }) => name === 'image').description,
     /Image, GIF, or MP4/u,
   );
   assert.equal(poll.options.find(({ name }) => name === 'question').required, true);
@@ -102,6 +113,7 @@ test('AI actions cover every shared slash and prefix command', () => {
     'stop_playback',
     'leave_voice',
     'caption_gif',
+    'speech_bubble_gif',
     'check_latency',
     'send_help',
     'change_prefix',

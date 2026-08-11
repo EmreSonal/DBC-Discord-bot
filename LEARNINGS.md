@@ -12,6 +12,9 @@
 - Ogg Opus resources can be sent to Discord voice without adding a native Opus encoder dependency.
 - FFmpeg `drawtext` needs a full-panel `boxw`/`boxh` plus `text_align=C+M` to center each line; centering `text_w` only centers the multiline block while leaving shorter lines left-aligned.
 - FFmpeg `drawtext` may silently use a regular font through fontconfig when `fontfile` is missing; validate the bold font file before rendering instead of trusting a successful FFmpeg exit.
+- For transparent GIF transforms, modify the RGBA alpha plane before `palettegen`, reserve a transparent palette entry, and verify alpha pixels on every decoded frame rather than relying on a visually white preview.
+- Define edge-to-edge image curves in pixel coordinates (`0` through `width - 1`); using the nominal width as the endpoint shifts the right-hand corner by one pixel.
+- A half ellipse has a vertical tangent at its endpoints and looks like a jagged wall in binary-transparent GIFs; a parabolic boundary keeps the corner slope finite.
 - FFprobe may omit duration for static images; allow that only for recognized static input types while retaining the duration limit for animated media.
 - On Windows, use `npm.cmd` when PowerShell execution policy blocks `npm.ps1`.
 - Resolve subprocess executable names from `process.platform`: Windows local/PATH tools use `.exe`, while Linux and macOS use extensionless names.
