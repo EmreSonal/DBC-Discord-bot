@@ -4,13 +4,26 @@ A small Discord music, image caption, and polling bot.
 
 ## Setup
 
-Requires Windows x64 and Node.js 24.17 or newer.
+Requires Node.js 24.7 or newer. The bundled automatic media-tool installer
+requires Windows x64; Linux setup is described below.
 
 ```powershell
 npm.cmd install
 npm.cmd run setup
 Copy-Item .env.example .env
 ```
+
+On Linux, install `yt-dlp`, `ffmpeg`, and `ffprobe` with the system package
+manager instead of running `npm run setup`. The bot automatically finds common
+DejaVu Sans, Liberation Sans, and Noto Sans bold-font installations. Otherwise,
+set `FONT_PATH` to the absolute path of an installed bold TTF/OTF file; on
+Debian/Ubuntu, install `fonts-dejavu-core` and use
+`/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf`. Startup rejects a
+missing font instead of letting FFmpeg silently substitute a regular font.
+Tool discovery uses `yt-dlp.exe` on Windows and `yt-dlp` on Linux;
+`YTDLP_PATH` can override either location. When a local Linux media tool was
+uploaded without executable permission, startup repairs that permission before
+validating the tool.
 
 Put the bot token in `.env`. To enable AI chat, also add an NVIDIA hosted API
 key as `NVIDIA_API_KEY`; [Kimi K2.6 on NVIDIA Build](https://build.nvidia.com/moonshotai/kimi-k2.6?nim=hosted)
@@ -49,6 +62,7 @@ is stored per server in `.data/prefixes.json`. Poll creation is slash-only.
 - `/search`, `!search <youtube|soundcloud> <query>`
 - `/queue`, `/skip`, `/stop`, `/leave` and their `!` forms
 - `/caption`, or `!caption <text>` with a PNG, JPEG, WebP, GIF, or MP4 attachment/reply
+- `/speechbubble`, or `!speechbubble` with a PNG, JPEG, WebP, GIF, or MP4 attachment/reply
 - `/poll` with a question, 2–10 options, optional duration, and optional multi-select
 - `/prefix`, `/ai-channel`, `/ping`, `/help` and their `!` forms
 
@@ -57,6 +71,8 @@ is stored per server in `.data/prefixes.json`. Poll creation is slash-only.
 per voter. Both the member creating it and the bot need **Send Polls**
 permission in that channel.
 Static caption inputs are converted to GIF output after the caption is added.
+Speech-bubble output is always a GIF: a wide bubble and downward tail are cut
+out of the top as real transparency, while animated inputs remain animated.
 The prefix and AI-channel commands require Administrator permission. `/help`
 and `!help` DM the full command list.
 

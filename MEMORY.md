@@ -1,6 +1,6 @@
 # Project memory
 
-- The bot is an ECMAScript-module Node.js project targeting Node 24.17 or newer.
+- The bot is an ECMAScript-module Node.js project targeting Node 24.7 or newer.
 - `npm run deploy` clears obsolete guild-scoped application commands before replacing the bot's global command list.
 - `run.bat` starts the bot from the project root through the existing `npm start` script and pauses when startup fails.
 - Runtime dependencies are intentionally limited to `discord.js` and `@discordjs/voice`.
@@ -13,10 +13,15 @@
 - The install link must request both `bot` and `applications.commands` with permission bitfield `562949956668416`, including Send Polls.
 - Message Content Intent is required for text commands and reply-based GIF captioning.
 - `npm run setup` installs validated yt-dlp, FFmpeg, and FFprobe binaries under `.tools/bin`.
+- Media executable discovery uses `.exe` names on Windows and extensionless names on Linux/macOS; explicit path environment variables take precedence.
+- The local ignored `.tools/bin` contains extensionless x86_64 Linux FFmpeg and FFprobe static GPL builds alongside the Windows executables.
+- On PebbleHost/Linux, startup automatically repairs missing executable permissions on local yt-dlp, FFmpeg, and FFprobe paths before validating them.
 - YouTube audio uses a bot-wide 10-track LRU cache at `%TEMP%\death-by-bot\youtube`; startup and shutdown clear it.
 - SoundCloud playback streams directly through FFmpeg instead of entering the YouTube cache.
 - Caption inputs may be Discord-hosted GIF/MP4 media or static PNG/JPEG/WebP images; inputs stay bounded to 10 MiB and 16 megapixels, animated media to 20 seconds, and output is always GIF.
 - Caption panel text is centered line-by-line, including multiline captions with uneven line lengths.
+- Caption rendering auto-discovers common bold fonts on Linux, honors `FONT_PATH`, and validates that the selected font file is readable during startup.
+- `/speechbubble` and its prefix/AI equivalents turn supported Discord-hosted static or animated media into GIFs with a smooth parabolic transparent cutout that begins at both top corners, never exceeds 25% of the image height, and preserves animation.
 - Administrators select one AI channel per guild with `/ai-channel` or its text form; it persists in `.data/ai-channels.json`.
 - AI chat prefers `moonshotai/kimi-k2.6` and automatically falls back to `mistralai/mistral-small-4-119b-2603` when NVIDIA returns model-unavailable; it remains disabled safely when `NVIDIA_API_KEY` is absent.
 - AI context is bounded and in memory only; supported multimodal inputs are up to four Discord-hosted JPEG/PNG/WebP images of at most 10 MiB each.
