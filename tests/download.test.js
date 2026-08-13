@@ -1,0 +1,178 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
+import test from 'node:test';
+import {
+  DownloadService,
+  handleDownloadInteraction,
+  handleDownloadMessage,
+} from '../src/download.js';
+
+const publicLookup = async () => [{ address: '93.184.216.34' }];
+const privateLookup = async () => [{ address: '10.0.0.7' }];
+
+const response = (body = 'data', { status = 200, headers = {} } = {}) => ({
+  status,
+  ok: status >= 200 && status < 300,
+  headers: {
+    get: (name) =>
+      Object.entries(headers).find(
+        ([key]) => key.toLowerCase() === name.toLowerCase(),
+      )?.[1] ?? null,
+  },
+  body: Readable.from([Buffer.from(body)]),
+});
+
+test('downloads a direct media URL via HTTPS GET', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'download-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const service = new DownloadService({
+    fetchImpl: async () => response('PNGDATA'),
+    lookupFn: publicLookup,
+    tmpDir: directory,
+  });
+
+  const result = await service.download('https://example.com/a.png');
+  assert.equal(result.buffer.toString(), 'PNGDATA');
+  assert.equal(result.name, 'download.png');
+  assert.equal(result.contentType, 'image/png');
+});
+
+test('rejects a URL that resolves to a private address before fetching', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'download-ssrf-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  let fetched = false;
+  const service = new DownloadService({
+    fetchImpl: async () => {
+      fetched = true;
+      return response('data');
+    },
+    lookupFn: privateLookup,
+    tmpDir: directory,
+  });
+
+  await assert.rejects(
+    service.download('https://internal.example/a.png'),
+    /private address/,
+  );
+  assert.equal(fetched, false);
+});
+
+test('downloads a page URL via yt-dlp with highest-quality args', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'download-ytdlp-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const calls = [];
+  const service = new DownloadService({
+    ytDlpPath: 'yt-dlp',
+    ffmpegPath: 'ffmpeg',
+    lookupFn: publicLookup,
+    tmpDir: directory,
+    runner: async (cmd, args) => {
+      calls.push({ cmd, args });
+      const template = args[args.indexOf('--output') + 1];
+      await writeFile(join(dirname(template), 'media.mp4'), 'MP4DATA');
+      return { stdout: '', stderr: '' };
+    },
+  });
+
+  const result = await service.download('https://www.youtube.com/watch?v=abc');
+  assert.equal(result.buffer.toString(), 'MP4DATA');
+  assert.equal(result.name, 'download.mp4');
+  assert.equal(result.contentType, 'video/mp4');
+
+  const { cmd, args } = calls[0];
+  assert.equal(cmd, 'yt-dlp');
+  assert.equal(args[args.indexOf('--format') + 1], 'bv*+ba/b');
+  assert.equal(args[args.indexOf('-S') + 1], 'res:1080,vcodec:h264');
+  assert.equal(args.at(-1), 'https://www.youtube.com/watch?v=abc');
+});
+
+test('downscales an over-limit video with ffmpeg before failing', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'download-shrink-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const ffmpegCalls = [];
+  const service = new DownloadService({
+    ytDlpPath: 'yt-dlp',
+    ffmpegPath: 'ffmpeg',
+    lookupFn: publicLookup,
+    tmpDir: directory,
+    runner: async (cmd, args) => {
+      if (cmd === 'yt-dlp') {
+        const template = args[args.indexOf('--output') + 1];
+        await writeFile(join(dirname(template), 'media.mp4'), 'x'.repeat(64));
+        return { stdout: '', stderr: '' };
+      }
+      ffmpegCalls.push(args);
+      await writeFile(args.at(-1), 'shrunk');
+      return { stdout: '', stderr: '' };
+    },
+  });
+
+  const result = await service.download('https://www.youtube.com/watch?v=abc', {
+    maxBytes: 10,
+  });
+  assert.equal(result.buffer.toString(), 'shrunk');
+  assert.equal(result.name, 'download.mp4');
+  const args = ffmpegCalls[0];
+  assert.ok(args.includes('scale=-2:720'));
+  assert.ok(args.includes('libx264'));
+});
+
+test('downloadMany reports a per-file summary with failures', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'download-many-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const service = new DownloadService({
+    lookupFn: publicLookup,
+    tmpDir: directory,
+    fetchImpl: async (url) =>
+      response('ok', url.pathname.includes('fail') ? { status: 404 } : {}),
+  });
+
+  const { results, downloaded, failed } = await service.downloadMany([
+    'https://a.com/ok.png',
+    'https://a.com/fail.png',
+    'https://a.com/also.png',
+  ]);
+  assert.equal(downloaded, 2);
+  assert.equal(failed, 1);
+  assert.equal(results.filter((r) => r.ok).length, 2);
+  assert.equal(results.filter((r) => !r.ok).length, 1);
+  assert.match(results.find((r) => !r.ok).error, /failed \(404\)/);
+});
+
+test('slash and prefix handlers post downloaded files and summaries', async () => {
+  const service = {
+    downloadMany: async (urls) => ({
+      results: [
+        { ok: true, url: urls[0], buffer: Buffer.from('a'), name: 'download.png' },
+        { ok: false, url: urls[1], error: 'Media download failed (404).' },
+      ],
+      downloaded: 1,
+      failed: 1,
+    }),
+  };
+
+  const edits = [];
+  const interaction = {
+    options: { getString: () => 'https://a.com/1.png https://a.com/fail.png' },
+    deferReply: async () => {},
+    editReply: async (payload) => edits.push(payload),
+    attachmentSizeLimit: 8 * 1024 * 1024,
+  };
+  await handleDownloadInteraction(interaction, service);
+  assert.equal(edits[0].files.length, 1);
+  assert.equal(edits[0].files[0].name, 'download.png');
+  assert.match(edits[0].content, /Downloaded 1; failed 1/);
+
+  const messageEdits = [];
+  const message = {
+    content: '!download https://a.com/1.png https://a.com/fail.png',
+    reply: async () => ({ edit: async (payload) => messageEdits.push(payload) }),
+  };
+  assert.equal(await handleDownloadMessage(message, service), true);
+  assert.equal(messageEdits[0].files.length, 1);
+  assert.match(messageEdits[0].content, /Downloaded 1; failed 1/);
+  assert.equal(await handleDownloadMessage({ content: '!other' }, service), false);
+});

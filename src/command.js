@@ -118,6 +118,27 @@ export const commands = [
         .setDescription('Image, GIF, or MP4 to turn into a speech-bubble GIF.')
         .setRequired(true),
     ),
+  guildCommand('download', 'Download and post media from one or more URLs.')
+    .addStringOption((option) =>
+      option
+        .setName('urls')
+        .setDescription('One or more space/newline-separated media URLs (max 10).')
+        .setMaxLength(1500)
+        .setRequired(true),
+    ),
+  guildCommand('gif', 'Convert an attached image/video or a URL into a GIF.')
+    .addAttachmentOption((option) =>
+      option
+        .setName('media')
+        .setDescription('Image, GIF, or MP4 to convert.')
+        .setRequired(false),
+    )
+    .addStringOption((option) =>
+      option
+        .setName('url')
+        .setDescription('URL of media to convert.')
+        .setRequired(false),
+    ),
   pollCommand,
   guildCommand('prefix', 'Change this server’s command prefix.')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
@@ -170,6 +191,16 @@ export const commandHelp = Object.freeze([
     name: 'speechbubble',
     usage: '+ image/GIF attachment or reply',
     description: 'Cut a transparent speech bubble into an image or animated GIF.',
+  },
+  {
+    name: 'download',
+    usage: '<urls>',
+    description: 'Download and post media from one or more URLs.',
+  },
+  {
+    name: 'gif',
+    usage: '<url> or attachment',
+    description: 'Convert an attached image/video or a URL into a GIF.',
   },
   {
     name: 'poll',
