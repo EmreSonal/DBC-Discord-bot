@@ -1,8 +1,9 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import {
   DEFAULT_MAX_MEDIA_BYTES,
+  MAX_URLS,
   MEDIA_MIME,
   MediaError,
   assertPublicHttpUrl,
@@ -56,6 +57,7 @@ export class DownloadService {
     runner = runProcess,
     tmpDir = tmpdir(),
     lookupFn,
+    proxyConnect,
   } = {}) {
     this.ytDlpPath = ytDlpPath;
     this.ffmpegPath = ffmpegPath;
@@ -64,6 +66,7 @@ export class DownloadService {
     this.runner = runner;
     this.tmpDir = tmpDir;
     this.lookupFn = lookupFn;
+    this.proxyConnect = proxyConnect;
   }
 
   async download(value, { signal, maxBytes = DEFAULT_MAX_MEDIA_BYTES } = {}) {
@@ -92,14 +95,22 @@ export class DownloadService {
           ffmpegLocation: this.ffmpegLocation,
           runner: this.runner,
           signal,
+          maxBytes,
+          lookupFn: this.lookupFn,
+          connect: this.proxyConnect,
         });
         ext = normalizeExtension(extname(filePath).slice(1)) || 'mp4';
       }
 
-      let buffer = await readFile(filePath);
-      if (buffer.length > maxBytes) {
+      // stat() BEFORE readFile(): never buffer an over-limit file into memory.
+      // Over-limit video is downscaled; over-limit non-video fails outright.
+      const { size } = await stat(filePath);
+      let buffer;
+      if (size > maxBytes) {
         buffer = await this.#shrinkToFit(filePath, directory, maxBytes, ext, signal);
         ext = 'mp4';
+      } else {
+        buffer = await readFile(filePath);
       }
       return {
         buffer,
@@ -164,24 +175,24 @@ export class DownloadService {
     } catch {
       fail('size', 'That video exceeds the upload limit and could not be downscaled.');
     }
-    const buffer = await readFile(output);
-    if (buffer.length > maxBytes) {
+    if ((await stat(output)).size > maxBytes) {
       fail('size', 'That video exceeds the upload limit even after downscaling.');
     }
-    return buffer;
+    return readFile(output);
   }
 }
 
-export const downloadSummary = (downloaded, failed, results) => {
+export const downloadSummary = (downloaded, failed, results, omitted = 0) => {
+  const omittedText = omitted
+    ? `\n…and ${omitted} more omitted (max ${MAX_URLS} per command).`
+    : '';
   if (!failed) {
-    return `Downloaded ${downloaded} file${downloaded === 1 ? '' : 's'}.`;
+    return `Downloaded ${downloaded} file${downloaded === 1 ? '' : 's'}.${omittedText}`;
   }
   const reasons = results
     .filter((result) => !result.ok)
     .map((result) => `• ${result.url}: ${result.error}`);
-  return (
-    `Downloaded ${downloaded}; failed ${failed}:\n${reasons.join('\n')}`
-  );
+  return `Downloaded ${downloaded}; failed ${failed}:\n${reasons.join('\n')}${omittedText}`;
 };
 
 const resultFiles = (results) =>
@@ -192,12 +203,12 @@ const resultFiles = (results) =>
 export async function handleDownloadInteraction(interaction, service, { onError } = {}) {
   await interaction.deferReply();
   try {
-    const urls = parseUrls(interaction.options.getString('urls', true));
+    const { urls, omitted } = parseUrls(interaction.options.getString('urls', true));
     const { results, downloaded, failed } = await service.downloadMany(urls, {
       maxBytes: uploadLimit(interaction),
     });
     await interaction.editReply({
-      content: downloadSummary(downloaded, failed, results),
+      content: downloadSummary(downloaded, failed, results, omitted),
       files: resultFiles(results),
     });
   } catch (error) {
@@ -214,10 +225,10 @@ export async function handleDownloadMessage(message, service, { prefix = '!downl
     allowedMentions: { repliedUser: false },
   });
   try {
-    const urls = parseUrls(text);
+    const { urls, omitted } = parseUrls(text);
     const { results, downloaded, failed } = await service.downloadMany(urls);
     await progress.edit({
-      content: downloadSummary(downloaded, failed, results),
+      content: downloadSummary(downloaded, failed, results, omitted),
       files: resultFiles(results),
     });
   } catch (error) {

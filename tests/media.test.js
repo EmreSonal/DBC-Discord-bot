@@ -11,21 +11,25 @@ import {
   parseUrls,
 } from '../src/media.js';
 
-test('parseUrls splits space/newline-separated URLs and caps at ten', () => {
+test('parseUrls splits space/newline-separated URLs and reports truncation', () => {
   assert.deepEqual(
     parseUrls('https://a.com/1.png\nhttps://a.com/2.png https://a.com/3.png'),
-    ['https://a.com/1.png', 'https://a.com/2.png', 'https://a.com/3.png'],
+    { urls: ['https://a.com/1.png', 'https://a.com/2.png', 'https://a.com/3.png'], omitted: 0 },
   );
-  assert.deepEqual(parseUrls('https://a.com/1.png, https://a.com/2.png'), [
-    'https://a.com/1.png',
-    'https://a.com/2.png',
-  ]);
-  assert.deepEqual(parseUrls('https://a.com/1.png  https://a.com/1.png'), [
-    'https://a.com/1.png',
-  ]);
+  assert.deepEqual(parseUrls('https://a.com/1.png, https://a.com/2.png'), {
+    urls: ['https://a.com/1.png', 'https://a.com/2.png'],
+    omitted: 0,
+  });
+  assert.deepEqual(parseUrls('https://a.com/1.png  https://a.com/1.png'), {
+    urls: ['https://a.com/1.png'],
+    omitted: 0,
+  });
   assert.throws(() => parseUrls('no urls here'), /http\(s\) media URL/);
   const many = Array.from({ length: 15 }, (_, i) => `https://a.com/${i}.png`).join(' ');
-  assert.equal(parseUrls(many).length, 10);
+  assert.deepEqual(parseUrls(many), {
+    urls: Array.from({ length: 10 }, (_, i) => `https://a.com/${i}.png`),
+    omitted: 5,
+  });
 });
 
 test('parseFrameRate parses num/den and rejects degenerate rates', () => {
@@ -121,14 +125,38 @@ test('canonicalizeSocialUrl normalizes Twitter proxies to canonical x.com', () =
   );
 });
 
+test('canonicalizeSocialUrl preserves subdomain boundaries', () => {
+  // Bare twitter.com maps to x.com; subdomains are left untouched (the old
+  // regex mangled www.twitter.com into the broken www.x.com).
+  assert.equal(
+    canonicalizeSocialUrl('https://www.twitter.com/user/status/123'),
+    'https://www.twitter.com/user/status/123',
+  );
+  assert.equal(
+    canonicalizeSocialUrl('https://mobile.twitter.com/user/status/123'),
+    'https://mobile.twitter.com/user/status/123',
+  );
+  assert.equal(
+    canonicalizeSocialUrl('https://twitter.com/user/status/123/photo/1'),
+    'https://x.com/user/status/123',
+  );
+});
+
 test('buildYtDlpArgs produces highest-quality args with an array (no shell string)', () => {
   const args = buildYtDlpArgs('https://youtube.com/watch?v=abc', '/tmp/out', {
     ffmpegLocation: '/tools/ffmpeg',
+    maxBytes: 10 * 1024 * 1024,
+    proxyUrl: 'http://127.0.0.1:3210',
   });
   assert.ok(args.includes('--ignore-config'));
   assert.ok(args.includes('--no-playlist'));
+  assert.equal(args[args.indexOf('--playlist-items') + 1], '1');
+  assert.equal(args[args.indexOf('--proxy') + 1], 'http://127.0.0.1:3210');
   assert.equal(args[args.indexOf('--format') + 1], 'bv*+ba/b');
-  assert.equal(args[args.indexOf('-S') + 1], 'res:1080,vcodec:h264');
+  // No resolution cap: vcodec:h264 is only a merge-container preference.
+  assert.equal(args[args.indexOf('-S') + 1], 'vcodec:h264');
+  assert.doesNotMatch(args[args.indexOf('-S') + 1], /res:/);
+  assert.equal(args[args.indexOf('--max-filesize') + 1], String(10 * 1024 * 1024));
   assert.equal(args[args.indexOf('--merge-output-format') + 1], 'mp4');
   assert.equal(args[args.indexOf('--ffmpeg-location') + 1], '/tools/ffmpeg');
   assert.equal(args.at(-2), '--');
@@ -138,4 +166,6 @@ test('buildYtDlpArgs produces highest-quality args with an array (no shell strin
 
   const noLocation = buildYtDlpArgs('https://a.com/v', '/tmp/out');
   assert.equal(noLocation.includes('--ffmpeg-location'), false);
+  assert.equal(noLocation.includes('--proxy'), false);
+  assert.equal(noLocation.includes('--max-filesize'), false);
 });

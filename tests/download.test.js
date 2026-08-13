@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import {
   DownloadService,
+  downloadSummary,
   handleDownloadInteraction,
   handleDownloadMessage,
 } from '../src/download.js';
@@ -85,7 +86,10 @@ test('downloads a page URL via yt-dlp with highest-quality args', async (t) => {
   const { cmd, args } = calls[0];
   assert.equal(cmd, 'yt-dlp');
   assert.equal(args[args.indexOf('--format') + 1], 'bv*+ba/b');
-  assert.equal(args[args.indexOf('-S') + 1], 'res:1080,vcodec:h264');
+  assert.equal(args[args.indexOf('-S') + 1], 'vcodec:h264');
+  assert.ok(args.includes('--playlist-items'));
+  assert.ok(args.includes('--proxy'));
+  assert.ok(args.includes('--max-filesize'));
   assert.equal(args.at(-1), 'https://www.youtube.com/watch?v=abc');
 });
 
@@ -140,6 +144,41 @@ test('downloadMany reports a per-file summary with failures', async (t) => {
   assert.equal(results.filter((r) => r.ok).length, 2);
   assert.equal(results.filter((r) => !r.ok).length, 1);
   assert.match(results.find((r) => !r.ok).error, /failed \(404\)/);
+});
+
+test('rejects an over-limit non-video download via stat before readFile', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'download-stat-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const service = new DownloadService({
+    ytDlpPath: 'yt-dlp',
+    ffmpegPath: 'ffmpeg',
+    lookupFn: publicLookup,
+    tmpDir: directory,
+    runner: async (cmd, args) => {
+      const template = args[args.indexOf('--output') + 1];
+      // yt-dlp emits an audio file (not in VIDEO_EXTENSIONS) larger than maxBytes.
+      await writeFile(join(dirname(template), 'media.m4a'), 'x'.repeat(1024));
+      return { stdout: '', stderr: '' };
+    },
+  });
+
+  await assert.rejects(
+    service.download('https://www.youtube.com/watch?v=abc', { maxBytes: 10 }),
+    /exceeds the upload limit/,
+  );
+  // The over-limit source was never buffered; the temp directory is cleaned up.
+  assert.deepEqual(await readdir(directory).catch(() => []), []);
+});
+
+test('downloadSummary reports omitted URLs when the list is truncated', () => {
+  assert.match(
+    downloadSummary(2, 0, [{ ok: true }, { ok: true }], 5),
+    /5 more omitted \(max 10 per command\)/,
+  );
+  assert.doesNotMatch(
+    downloadSummary(2, 0, [{ ok: true }, { ok: true }]),
+    /omitted/,
+  );
 });
 
 test('slash and prefix handlers post downloaded files and summaries', async () => {

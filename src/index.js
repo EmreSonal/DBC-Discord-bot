@@ -450,7 +450,7 @@ async function executeAiAction({ name, arguments: args }, message, { signal } = 
       }
       case 'download_media': {
         requireAttachFiles(message);
-        const urls = parseUrls(String(args.urls || ''));
+        const { urls, omitted } = parseUrls(String(args.urls || ''));
         const { results, downloaded, failed } = await downloads.downloadMany(urls, {
           signal,
         });
@@ -458,7 +458,7 @@ async function executeAiAction({ name, arguments: args }, message, { signal } = 
         const files = results
           .filter((result) => result.ok)
           .map((result) => ({ attachment: result.buffer, name: result.name }));
-        const summary = downloadSummary(downloaded, failed, results);
+        const summary = downloadSummary(downloaded, failed, results, omitted);
         await message.reply({
           content: summary,
           files,

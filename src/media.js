@@ -2,6 +2,7 @@ import { lookup } from 'node:dns/promises';
 import { open, readdir, rm } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
+import { createGuardProxy } from './guard-proxy.js';
 import { runProcess } from './process.js';
 
 export const MAX_URLS = 10;
@@ -129,6 +130,8 @@ export async function assertPublicHttpUrl(value, { lookupFn = lookup } = {}) {
 export function parseUrls(text, { max = MAX_URLS } = {}) {
   const tokens = String(text ?? '').split(/\s+/u).filter(Boolean);
   const urls = [];
+  const seen = new Set();
+  let omitted = 0;
   for (const raw of tokens) {
     const candidate = raw.trim().replace(/[),.;!?'"\]}]+$/u, '');
     if (!/^https?:\/\//iu.test(candidate)) continue;
@@ -139,12 +142,16 @@ export function parseUrls(text, { max = MAX_URLS } = {}) {
       continue;
     }
     if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
-    if (urls.includes(candidate)) continue;
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    if (urls.length >= max) {
+      omitted += 1;
+      continue;
+    }
     urls.push(candidate);
-    if (urls.length >= max) break;
   }
   if (!urls.length) fail('url', 'Provide at least one http(s) media URL.');
-  return urls;
+  return { urls, omitted };
 }
 
 export function classifyUrl(value) {
@@ -180,9 +187,17 @@ export function canonicalizeSocialUrl(value) {
   const isProxy = /(?:^|\.)(?:vxtwitter|fxtwitter|fixupx)\.com$/iu.test(host);
   const isX = /(?:^|\.)x\.com$/iu.test(host);
   if (!isTwitter && !isProxy && !isX) return value;
-  if (isTwitter || isProxy) {
-    url.hostname = host.replace(/(?:twitter|vxtwitter|fxtwitter|fixupx)\.com$/iu, 'x.com');
-  }
+  // Rewrite only the bare domain or a known embed-proxy domain to x.com.
+  // Subdomains (www.twitter.com, mobile.twitter.com, …) are left untouched so
+  // the subdomain boundary is preserved (the old regex mangled www.twitter.com
+  // into www.x.com).
+  const canonicalHost = {
+    'twitter.com': 'x.com',
+    'vxtwitter.com': 'x.com',
+    'fxtwitter.com': 'x.com',
+    'fixupx.com': 'x.com',
+  }[host];
+  if (canonicalHost) url.hostname = canonicalHost;
   url.pathname = url.pathname.replace(/\/?(?:photo|video)\/\d+\/?$/iu, '');
   return url.href;
 }
@@ -229,6 +244,9 @@ export async function downloadHttpFile(
   await assertPublicHttpUrl(value, { lookupFn });
   const controller = new AbortController();
   let timedOut = false;
+  // Wall-clock deadline for the whole response (not an idle timeout): a
+  // progressing near-limit transfer may still be aborted once `timeoutMs`
+  // elapses. This is intentional — the cap bounds total download duration.
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
@@ -302,20 +320,34 @@ export async function downloadHttpFile(
   }
 }
 
-export function buildYtDlpArgs(url, outputDir, { ffmpegLocation } = {}) {
+export function buildYtDlpArgs(
+  url,
+  outputDir,
+  { ffmpegLocation, maxBytes, proxyUrl } = {},
+) {
   return [
     '--ignore-config',
     '--no-playlist',
+    '--playlist-items',
+    '1',
     '--no-warnings',
     '--no-progress',
     '--js-runtimes',
     'node',
+    // Route every yt-dlp connection (redirects, extractor URLs, manifests,
+    // fragments) through the guard proxy so no hop can reach a private host.
+    ...(proxyUrl ? ['--proxy', proxyUrl] : []),
     '--format',
     'bv*+ba/b',
+    // Highest available resolution (no `res:` cap). `vcodec:h264` is kept only
+    // as a merge-container compatibility preference, never a resolution limit.
     '-S',
-    'res:1080,vcodec:h264',
+    'vcodec:h264',
     '--merge-output-format',
     'mp4',
+    // Bound the produced file: abort if the selected format is already known to
+    // exceed the upload limit (defense-in-depth on top of the post-download stat).
+    ...(maxBytes ? ['--max-filesize', String(maxBytes)] : []),
     ...(ffmpegLocation ? ['--ffmpeg-location', ffmpegLocation] : []),
     '--output',
     join(outputDir, 'media.%(ext)s'),
@@ -333,25 +365,33 @@ export async function downloadWithYtDlp(
     runner = runProcess,
     signal,
     timeoutMs = 5 * 60_000,
+    maxBytes,
+    proxyUrl,
+    lookupFn,
+    connect,
   } = {},
 ) {
+  // Start our own guard proxy when the caller did not supply one. The proxy is
+  // closed as soon as yt-dlp exits (its network I/O is finished by then).
+  const ownProxy = proxyUrl ? null : await createGuardProxy({ lookupFn, connect });
   try {
     await runner(
       ytDlpPath,
-      buildYtDlpArgs(url, outputDir, { ffmpegLocation }),
+      buildYtDlpArgs(url, outputDir, {
+        ffmpegLocation,
+        maxBytes,
+        proxyUrl: proxyUrl || ownProxy.url,
+      }),
       { timeoutMs, maxBuffer: 4 * 1024 * 1024, signal },
     );
   } catch {
     if (signal?.aborted) fail('cancelled', 'The download was cancelled.');
     fail('download', 'Could not download that media.');
+  } finally {
+    await ownProxy?.close();
   }
   const files = await readdir(outputDir).catch(() => []);
   const produced = files.find((name) => name.startsWith('media.'));
   if (!produced) fail('download', 'The download produced no media file.');
   return join(outputDir, produced);
-}
-
-export async function findProducedFile(outputDir, prefix = 'media.') {
-  const files = await readdir(outputDir).catch(() => []);
-  return files.find((name) => name.startsWith(prefix)) || null;
 }

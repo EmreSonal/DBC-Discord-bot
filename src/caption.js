@@ -316,7 +316,7 @@ export async function probeMedia(
         '-v',
         'error',
         '-show_entries',
-        'format=duration:stream=codec_type,width,height,r_frame_rate,avg_frame_rate,nb_frames',
+        'format=duration:stream=codec_type,width,height,avg_frame_rate',
         '-of',
         'json',
         file,

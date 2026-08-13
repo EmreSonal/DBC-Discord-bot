@@ -90,6 +90,10 @@ export class GifService {
     this.lookupFn = lookupFn;
   }
 
+  // GIF conversion intentionally uses a fixed 10 MiB cap (DEFAULT_MAX_MEDIA_BYTES)
+  // rather than the per-interaction `attachmentSizeLimit` honored by /download:
+  // GIF output balloons with fps/resolution, so a stable ceiling keeps results
+  // uploadable and bounded regardless of the server's boost tier.
   convert(source, { signal, maxBytes = DEFAULT_MAX_MEDIA_BYTES } = {}) {
     requireActive(signal);
     return this.#convert(source, signal, maxBytes);
@@ -127,9 +131,16 @@ export class GifService {
             ffmpegLocation: this.ffmpegLocation,
             runner: this.runner,
             signal,
+            maxBytes,
+            lookupFn: this.lookupFn,
           });
           inputPath = downloaded;
           sourceType = normalizeExtension(extname(downloaded).slice(1)) || 'mp4';
+          // Bound the page-source input too: reject before probing/rendering so a
+          // huge source can't be buffered or fed to FFmpeg.
+          if ((await stat(inputPath)).size > maxBytes) {
+            fail('size', 'That media is larger than the upload limit.');
+          }
         }
       }
 
