@@ -10,6 +10,7 @@ import {
   handleDownloadInteraction,
   handleDownloadMessage,
 } from '../src/download.js';
+import { CAP_TOLERANCE_BYTES, WORKING_CAP_FACTOR } from '../src/media.js';
 
 const publicLookup = async () => [{ address: '93.184.216.34' }];
 const privateLookup = async () => [{ address: '10.0.0.7' }];
@@ -177,6 +178,64 @@ test('rejects an over-limit non-video download via stat before readFile', async 
   );
   // The over-limit source was never buffered; the temp directory is cleaned up.
   assert.deepEqual(await readdir(directory).catch(() => []), []);
+});
+
+test('aggregate disk monitor aborts multiple top-level sidecars and cleans temp', async (t) => {
+  // Regression for the aggregateSize lost-update race: several concurrently
+  // growing top-level files whose aggregate exceeds maxBytes + tolerance while
+  // each file individually stays under the working cap. The monitor must fire
+  // (aborting the runner) and the temp directory must be cleaned up.
+  const tmpBase = await mkdtemp(join(tmpdir(), 'aggregate-cap-'));
+  t.after(() => rm(tmpBase, { recursive: true, force: true }));
+
+  const uploadLimit = 1024 * 1024; // 1 MiB
+  const workingCap = uploadLimit * WORKING_CAP_FACTOR; // 4 MiB
+  const threshold = workingCap + CAP_TOLERANCE_BYTES; // 6 MiB
+  const fileBytes = 2 * 1024 * 1024; // each under the working cap
+  const fileNames = ['media.f137.mp4', 'media.f140.m4a', 'media.part', 'media.info.json'];
+  const aggregate = fileNames.length * fileBytes; // 8 MiB
+  assert.ok(fileBytes < workingCap, 'each file must be individually under the working cap');
+  assert.ok(
+    aggregate > threshold,
+    `aggregate ${aggregate} must exceed threshold ${threshold}`,
+  );
+
+  let aborted = false;
+  const service = new DownloadService({
+    ytDlpPath: 'yt-dlp',
+    ffmpegPath: 'ffmpeg',
+    lookupFn: publicLookup,
+    tmpDir: tmpBase,
+    runner: async (_cmd, args, { signal }) => {
+      // Emulate yt-dlp writing several sidecars at once, then sitting idle until
+      // the cap monitor aborts it.
+      const template = args[args.indexOf('--output') + 1];
+      const outDir = dirname(template);
+      for (const name of fileNames) {
+        await writeFile(join(outDir, name), Buffer.alloc(fileBytes, 0x5a));
+      }
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 800);
+        signal.addEventListener(
+          'abort',
+          () => {
+            aborted = true;
+            clearTimeout(timer);
+            reject(new Error('aborted by cap monitor'));
+          },
+          { once: true },
+        );
+      });
+      return { stdout: '', stderr: '' };
+    },
+  });
+
+  await assert.rejects(
+    service.download('https://www.youtube.com/watch?v=abc', { maxBytes: uploadLimit }),
+    (err) => err.code === 'size',
+  );
+  assert.equal(aborted, true, 'the monitor must abort the runner on aggregate breach');
+  assert.deepEqual(await readdir(tmpBase).catch(() => []), [], 'temp dir must be cleaned');
 });
 
 test('downloadSummary reports omitted URLs when the list is truncated', () => {

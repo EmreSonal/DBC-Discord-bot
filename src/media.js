@@ -181,13 +181,29 @@ function ipv6Reason(bytes) {
   if (isZeroBytes(bytes, 0, 10) && bytes[10] === 0xff && bytes[11] === 0xff) {
     return ipv4Reason([bytes[12], bytes[13], bytes[14], bytes[15]]);
   }
-  // NAT64 64:ff9b::/96 — transition mechanism; fail closed (never whitelist).
+  // IPv4-translated ::ffff:0:0:0/96 (RFC 6052 SIIT) — distinct from the mapped
+  // form above: the `ffff` is in bytes 8-9, bytes 10-11 are zero, and the
+  // embedded IPv4 is in bytes 12-15. Decode and run the IPv4 checks.
+  if (
+    isZeroBytes(bytes, 0, 8) &&
+    bytes[8] === 0xff &&
+    bytes[9] === 0xff &&
+    isZeroBytes(bytes, 10, 12)
+  ) {
+    return ipv4Reason([bytes[12], bytes[13], bytes[14], bytes[15]]);
+  }
+  // NAT64 (RFC 6052 well-known 64:ff9b::/96 + RFC 8215 local-use
+  // 64:ff9b:1::/48) — transition mechanism; fail closed (never whitelist).
+  // Deny the whole 64:ff9b::/48 supernet of the WKP prefix (bytes 0-5 =
+  // 0064 ff9b 0000) AND the local-use 64:ff9b:1::/48 (bytes 0-5 =
+  // 0064 ff9b 0001); together these cover the 64:ff9b::/47 NAT64 space.
   if (
     bytes[0] === 0x00 &&
     bytes[1] === 0x64 &&
     bytes[2] === 0xff &&
     bytes[3] === 0x9b &&
-    isZeroBytes(bytes, 4, 12)
+    bytes[4] === 0x00 &&
+    (bytes[5] === 0x00 || bytes[5] === 0x01)
   ) {
     return 'nat64';
   }
@@ -217,6 +233,9 @@ function ipv6Reason(bytes) {
   if ((bytes[0] & 0xfe) === 0xfc) return 'ula';
   // Link-local fe80::/10.
   if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) return 'link-local';
+  // Deprecated site-local fec0::/10 — byte 0 = fe, byte 1 top bits = 11
+  // (0xc0-0xff). Distinct from link-local (top bits = 10).
+  if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0xc0) return 'site-local';
   // Multicast ff00::/8.
   if (bytes[0] === 0xff) return 'multicast';
   return null;
@@ -525,17 +544,20 @@ const aggregateSize = async (dir) => {
   } catch {
     return 0;
   }
-  let total = 0;
-  await Promise.all(
+  const sizes = await Promise.all(
     names.map(async (name) => {
       try {
-        total += (await stat(join(dir, name))).size;
+        return (await stat(join(dir, name))).size;
       } catch {
         /* raced deletion */
+        return 0;
       }
     }),
   );
-  return total;
+  // Sum AFTER every stat resolves. The previous form (`total += await stat(...)`
+  // inside the concurrent callbacks) read `total` before each await, so the
+  // completions overwrote each other and only the last file was counted.
+  return sizes.reduce((sum, size) => sum + size, 0);
 };
 
 export async function downloadWithYtDlp(

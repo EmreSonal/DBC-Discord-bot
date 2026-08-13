@@ -38,3 +38,6 @@
 - Match provider negation with provider-specific phrases; a broad nearby-word regex both misses `not from SoundCloud` and misreads unrelated text such as `don't stop; use SoundCloud`.
 - NVIDIA may list a hosted model yet return 404 “function not found for account”; treat that as model unavailability and use a tested same-provider fallback rather than blaming the API key or request schema.
 - Report automated and provider verification separately from visible Discord end-to-end confirmation; passing mocks and API calls does not prove the live message path.
+- Before launching an updated branch, verify a clean fast-forward, dependency and test success, and no existing `src/index.js` process; redeploy global commands only when their metadata changed.
+- GIF transforms must preserve source timing and resolution: probe `avg_frame_rate` (not `r_frame_rate`, which is unreliable for VFR GIFs), drop hardcoded `fps=`/`scale=` filters, and use `palettegen=stats_mode=diff` + `paletteuse=dither=bayer` (not full-palette `sierra2_4a`) so re-encoding neither resamples VFR cadence nor inflates file size.
+- Never do `total += await x` inside concurrent `Promise.all` callbacks: each continuation reads the pre-await `total`, so with N files only the last completion is counted. Collect the awaited values first, then reduce (or use a sequential `for...of`).

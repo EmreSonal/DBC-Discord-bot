@@ -35,3 +35,5 @@
 - The complete OAuth link must include `bot applications.commands` and permission value `562949956668416`; the current Developer Portal bare-link defaults omit the bot scope.
 - The current AI feature batch passes automated, provider, and media checks, but a visible Discord message round trip is not yet confirmed and the Developer Portal default-install changes remain unsaved.
 - Standard tests run with `npm test`; real FFmpeg tests use `RUN_MEDIA_TESTS=1`, and network media tests use `RUN_LIVE_MEDIA_TESTS=1`.
+- Media download SSRF guard classifies IPs on bytes (`classifyAddress`/`parseIPv6`) and fails closed on every transition/local range: IPv4-mapped/compatible/translated, NAT64 (`64:ff9b::/48` supernet + local-use `64:ff9b:1::/48`), 6to4, Teredo, ULA, link-local, site-local `fec0::/10`, and multicast.
+- Release startup uses the checked-in Node version requirements, current npm dependencies, and a single `src/index.js` runtime; run `npm run deploy` first when slash-command metadata changes.

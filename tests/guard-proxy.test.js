@@ -154,6 +154,11 @@ const NON_PUBLIC_LITERALS = [
   '2001:0000:4136:e378:8000:63bf:3fff:fdd2',
   '2001:db8::1',
   '100::1',
+  '::ffff:0:7f00:1',
+  '::ffff:0:127.0.0.1',
+  '64:ff9b:1::7f00:1',
+  'fec0::1',
+  'feff::1',
   '0.0.0.0',
   '10.0.0.1',
   '127.0.0.1',
@@ -242,6 +247,41 @@ test('guard proxy blocks a hex-mapped loopback over the HTTP absolute-URI path',
   } finally {
     await proxy.close();
     await secret.close();
+  }
+});
+
+// Remaining transition/local-use forms (corrective pass #3): IPv4-translated
+// ::ffff:0:0:0/96, NAT64 local-use 64:ff9b:1::/48, and deprecated site-local
+// fec0::/10 must all fail closed on BOTH proxy paths.
+const NEW_TRANSITION_LITERALS = ['::ffff:0:7f00:1', '64:ff9b:1::7f00:1', 'fec0::1'];
+
+test('guard proxy blocks IPv4-translated/NAT64-local/site-local CONNECT tunnels', async () => {
+  for (const literal of NEW_TRANSITION_LITERALS) {
+    const secret = await startServer();
+    const proxy = await createGuardProxy();
+    try {
+      const response = await connectTo(proxy.port, `[${literal}]:${secret.port}`);
+      assert.match(response, /^HTTP\/1\.1 403/, literal);
+      assert.equal(secret.requests.length, 0, literal);
+    } finally {
+      await proxy.close();
+      await secret.close();
+    }
+  }
+});
+
+test('guard proxy blocks IPv4-translated/NAT64-local/site-local HTTP absolute-URI requests', async () => {
+  for (const literal of NEW_TRANSITION_LITERALS) {
+    const secret = await startServer();
+    const proxy = await createGuardProxy();
+    try {
+      const result = await proxiedGet(proxy.port, `http://[${literal}]:${secret.port}/secret`);
+      assert.equal(result.status, 403, literal);
+      assert.equal(secret.requests.length, 0, literal);
+    } finally {
+      await proxy.close();
+      await secret.close();
+    }
   }
 });
 
