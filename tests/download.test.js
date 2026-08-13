@@ -93,10 +93,11 @@ test('downloads a page URL via yt-dlp with highest-quality args', async (t) => {
   assert.equal(args.at(-1), 'https://www.youtube.com/watch?v=abc');
 });
 
-test('downscales an over-limit video with ffmpeg before failing', async (t) => {
+test('downscales an over-limit video with ffmpeg under the working cap (F4)', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'download-shrink-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const ffmpegCalls = [];
+  const ytDlpArgs = [];
   const service = new DownloadService({
     ytDlpPath: 'yt-dlp',
     ffmpegPath: 'ffmpeg',
@@ -104,8 +105,12 @@ test('downscales an over-limit video with ffmpeg before failing', async (t) => {
     tmpDir: directory,
     runner: async (cmd, args) => {
       if (cmd === 'yt-dlp') {
+        ytDlpArgs.push(args);
         const template = args[args.indexOf('--output') + 1];
-        await writeFile(join(dirname(template), 'media.mp4'), 'x'.repeat(64));
+        // A source over the upload limit (10) but under the working cap (10*4=40)
+        // is downloaded by yt-dlp, then reduced by #shrinkToFit — this mirrors
+        // real yt-dlp behavior (a known-over-limit source is NOT skipped).
+        await writeFile(join(dirname(template), 'media.mp4'), 'x'.repeat(20));
         return { stdout: '', stderr: '' };
       }
       ffmpegCalls.push(args);
@@ -119,6 +124,10 @@ test('downscales an over-limit video with ffmpeg before failing', async (t) => {
   });
   assert.equal(result.buffer.toString(), 'shrunk');
   assert.equal(result.name, 'download.mp4');
+  // The yt-dlp subprocess is given the WORKING cap (10 * WORKING_CAP_FACTOR),
+  // not the upload limit, so an over-limit source reaches #shrinkToFit.
+  const yargs = ytDlpArgs[0];
+  assert.equal(yargs[yargs.indexOf('--max-filesize') + 1], String(10 * 4));
   const args = ffmpegCalls[0];
   assert.ok(args.includes('scale=-2:720'));
   assert.ok(args.includes('libx264'));

@@ -6,6 +6,7 @@ import {
   MAX_URLS,
   MEDIA_MIME,
   MediaError,
+  WORKING_CAP_FACTOR,
   assertPublicHttpUrl,
   canonicalizeSocialUrl,
   classifyUrl,
@@ -90,12 +91,16 @@ export class DownloadService {
           lookupFn: this.lookupFn,
         });
       } else {
+        // Spool under a WORKING cap (larger than the upload limit) so a
+        // known-over-limit source can still be downscaled (F4). The upload
+        // limit is enforced below via stat() + #shrinkToFit.
+        const workingCap = maxBytes * WORKING_CAP_FACTOR;
         filePath = await downloadWithYtDlp(canonical, directory, {
           ytDlpPath: this.ytDlpPath,
           ffmpegLocation: this.ffmpegLocation,
           runner: this.runner,
           signal,
-          maxBytes,
+          maxBytes: workingCap,
           lookupFn: this.lookupFn,
           connect: this.proxyConnect,
         });

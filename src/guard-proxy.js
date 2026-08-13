@@ -1,7 +1,8 @@
+import { timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
-import { connect as netConnect, isIP } from 'node:net';
+import { connect as netConnect } from 'node:net';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { isPrivateAddress } from './media.js';
+import { classifyAddress, stripBrackets } from './media.js';
 
 // In-process HTTP(S) forward proxy that guards every hop of yt-dlp's and
 // ffmpeg's network I/O against SSRF. yt-dlp is pointed at it via `--proxy`
@@ -16,11 +17,15 @@ import { isPrivateAddress } from './media.js';
 // tunnels; the tunnel is opened only after the same validation, so the
 // client performs its own TLS handshake through a socket already pinned to a
 // public address (no DNS-rebinding window).
+//
+// The proxy also (a) requires a per-job credential (F6) and (b) enforces an
+// in-flight byte budget (F3): server->client bytes relayed across every
+// request/tunnel are summed, and exceeding `maxBytes` destroys the socket(s)
+// and invokes `onBudgetExceeded` so the caller can terminate the subprocess.
 
 const BLOCK_STATUS = 403;
 const BLOCK_BODY = 'Blocked: private or unresolvable address.\n';
-
-const SSRF = Symbol('ssrf');
+const AUTH_STATUS = 407;
 
 function ssrf(message) {
   const error = new Error(message);
@@ -39,10 +44,10 @@ function parseAuthority(authority) {
 }
 
 export async function resolvePublicAddress(host, lookupFn = dnsLookup) {
-  const family = isIP(host);
-  if (family) {
-    if (isPrivateAddress(host)) throw ssrf('The media URL points to a private address.');
-    return { address: host, family };
+  const classification = classifyAddress(host);
+  if (classification.family !== null) {
+    if (!classification.isPublic) throw ssrf('The media URL points to a private address.');
+    return { address: stripBrackets(host), family: classification.family };
   }
   let addresses;
   try {
@@ -51,7 +56,7 @@ export async function resolvePublicAddress(host, lookupFn = dnsLookup) {
     throw ssrf('Could not resolve the media host.');
   }
   if (!addresses?.length) throw ssrf('Could not resolve the media host.');
-  if (addresses.some(({ address }) => isPrivateAddress(address))) {
+  if (addresses.some(({ address }) => !classifyAddress(address).isPublic)) {
     throw ssrf('The media URL points to a private address.');
   }
   const first = addresses[0];
@@ -76,16 +81,78 @@ const makeHttpAgent = (connect) => {
   return agent;
 };
 
+const safeEqual = (a, b) => {
+  const ba = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  return ba.length > 0 && ba.length === bb.length && timingSafeEqual(ba, bb);
+};
+
 export async function createGuardProxy({
   lookupFn = dnsLookup,
   connect = netConnect,
   port = 0,
+  token,
+  maxBytes = 0,
+  onBudgetExceeded,
 } = {}) {
   const sockets = new Set();
   const httpAgent = makeHttpAgent(connect);
   const server = http.createServer();
 
+  // In-flight byte budget (F3): cumulative server->client bytes across every
+  // request and tunnel. Once exceeded, every further connection is refused and
+  // the caller is notified (so it can terminate the subprocess).
+  let relayed = 0;
+  let budgetExceeded = false;
+  const noteRelayed = (n) => {
+    if (maxBytes <= 0) return false;
+    relayed += n;
+    if (relayed > maxBytes) {
+      if (!budgetExceeded) {
+        budgetExceeded = true;
+        onBudgetExceeded?.();
+      }
+      return true;
+    }
+    return false;
+  };
+
+  // Per-job credential (F6): accept the token either as Proxy-Authorization
+  // (Basic, sent by yt-dlp on the CONNECT handshake from the proxy URL's
+  // userinfo) or as the X-Proxy-Token header (sent on the HTTP absolute-URI
+  // path via `--add-header`).
+  const authorized = (req) => {
+    if (!token) return true;
+    const proxyAuth = req.headers['proxy-authorization'];
+    if (proxyAuth) {
+      const match = /^Basic\s+(.+)$/iu.exec(proxyAuth);
+      if (match) {
+        let decoded = '';
+        try {
+          decoded = Buffer.from(match[1], 'base64').toString('utf8');
+        } catch {
+          decoded = '';
+        }
+        if (safeEqual(decoded.split(':')[0], token)) return true;
+      }
+    }
+    return safeEqual(req.headers['x-proxy-token'], token);
+  };
+
   server.on('request', async (req, res) => {
+    if (!authorized(req)) {
+      res.writeHead(AUTH_STATUS, {
+        'proxy-authenticate': 'Basic realm="guard"',
+        'content-type': 'text/plain',
+      });
+      res.end('Proxy authentication required.\n');
+      return;
+    }
+    if (budgetExceeded) {
+      res.writeHead(502, { 'content-type': 'text/plain' });
+      res.end('Download size limit reached.\n');
+      return;
+    }
     let target;
     try {
       target = new URL(req.url);
@@ -106,6 +173,7 @@ export async function createGuardProxy({
       headers.host = target.host;
       delete headers['proxy-connection'];
       delete headers['proxy-authorization'];
+      delete headers['x-proxy-token'];
       const upstream = http.request(
         {
           host: address,
@@ -118,7 +186,17 @@ export async function createGuardProxy({
         },
         (upstreamRes) => {
           res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
-          upstreamRes.pipe(res);
+          upstreamRes.on('data', (chunk) => {
+            if (noteRelayed(chunk.length)) {
+              upstreamRes.destroy();
+              req.destroy();
+              res.destroy();
+              return;
+            }
+            res.write(chunk);
+          });
+          upstreamRes.on('end', () => res.end());
+          upstreamRes.on('error', () => res.destroy());
         },
       );
       upstream.on('error', () => {
@@ -127,12 +205,27 @@ export async function createGuardProxy({
       });
       req.pipe(upstream);
     } catch {
-      res.writeHead(BLOCK_STATUS, { 'content-type': 'text/plain' });
+      if (!res.headersSent) {
+        res.writeHead(BLOCK_STATUS, { 'content-type': 'text/plain' });
+      }
       res.end(BLOCK_BODY);
     }
   });
 
   server.on('connect', async (req, clientSocket, head) => {
+    if (!authorized(req)) {
+      clientSocket.write(
+        `HTTP/1.1 ${AUTH_STATUS} Proxy Authentication Required\r\n` +
+          'Proxy-Authenticate: Basic realm="guard"\r\n\r\n',
+      );
+      clientSocket.end();
+      return;
+    }
+    if (budgetExceeded) {
+      clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
     const { host, port } = parseAuthority(req.url);
     try {
       const { address, family } = await resolvePublicAddress(host, lookupFn);
@@ -146,8 +239,26 @@ export async function createGuardProxy({
         upstream.removeListener('error', fail);
         clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
         if (head && head.length) upstream.write(head);
-        upstream.pipe(clientSocket);
-        clientSocket.pipe(upstream);
+        upstream.on('data', (chunk) => {
+          if (noteRelayed(chunk.length)) {
+            upstream.destroy();
+            clientSocket.destroy();
+            return;
+          }
+          clientSocket.write(chunk);
+        });
+        clientSocket.on('data', (chunk) => {
+          if (budgetExceeded) {
+            clientSocket.destroy();
+            upstream.destroy();
+            return;
+          }
+          upstream.write(chunk);
+        });
+        upstream.on('end', () => clientSocket.end());
+        upstream.on('close', () => clientSocket.end());
+        clientSocket.on('close', () => upstream.destroy());
+        clientSocket.on('error', () => upstream.destroy());
       });
       clientSocket.once('error', () => upstream.destroy());
     } catch {
@@ -173,6 +284,10 @@ export async function createGuardProxy({
   return {
     url: proxyUrl,
     port: address.port,
+    token,
+    get budgetExceeded() {
+      return budgetExceeded;
+    },
     close() {
       if (closed) return Promise.resolve();
       closed = true;
