@@ -163,6 +163,33 @@ export const commands = [
         .setName('enabled')
         .setDescription('Disable AI chat when set to false.'),
     ),
+  guildCommand('llm-model', 'List or set the OpenRouter model for LLM chat.')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addSubcommand((subcommand) =>
+      subcommand
+        .setName('list')
+        .setDescription('List available OpenRouter chat models.'),
+    )
+    .addSubcommand((subcommand) =>
+      subcommand
+        .setName('set')
+        .setDescription('Set the model used for LLM chat.')
+        .addStringOption((option) =>
+          option
+            .setName('slug')
+            .setDescription('Model slug, e.g. google/gemini-3.7-flash.')
+            .setMaxLength(200)
+            .setRequired(true),
+        ),
+    ),
+  guildCommand('llm-ingest', 'Rebuild LLM memory from channel history.')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addChannelOption((option) =>
+      option
+        .setName('channel')
+        .setDescription('Channel to ingest. Defaults to the current channel.')
+        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement),
+    ),
   guildCommand('ping', 'Show the bot and Discord API latency.'),
   guildCommand('help', 'DM the command list to you.'),
 ];
@@ -219,6 +246,20 @@ export const commandHelp = Object.freeze([
     usage: '[#channel|off]',
     description: 'Configure this server’s AI chat channel. Administrators only.',
     administratorOnly: true,
+  },
+  {
+    name: 'llm-model',
+    usage: '<list|set <slug>>',
+    description: 'List or set the OpenRouter model. Administrators only.',
+    administratorOnly: true,
+    slashOnly: true,
+  },
+  {
+    name: 'llm-ingest',
+    usage: '[#channel]',
+    description: 'Rebuild LLM memory from channel history. Administrators only.',
+    administratorOnly: true,
+    slashOnly: true,
   },
   { name: 'ping', usage: '', description: 'Show bot and Discord API latency.' },
   { name: 'help', usage: '', description: 'DM this command list to you.' },

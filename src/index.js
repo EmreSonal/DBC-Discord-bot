@@ -12,7 +12,11 @@ import {
   StringSelectMenuBuilder,
 } from 'discord.js';
 import { AiChannelStore } from './ai-config.js';
-import { DiscordAssistant } from './assistant.js';
+import { LlmAssistant, isMentioned, splitDiscordMessage } from './llm-assistant.js';
+import { LlmConfigStore } from './llm-config.js';
+import { ingestChannelHistory, IngestError } from './llm-ingest.js';
+import { LlmMemory, eventToText } from './llm-memory.js';
+import { SkillRegistry, SKILL_DEFINITIONS } from './llm-skills.js';
 import {
   CaptionError,
   CaptionQueue,
@@ -42,11 +46,10 @@ import {
 import { MediaError, parseUrls } from './media.js';
 import { MusicError, MusicManager } from './music.js';
 import {
-  NVIDIA_DEFAULT_FALLBACK_MODEL,
-  NVIDIA_DEFAULT_MODEL,
-  NVIDIA_DEFAULT_URL,
-  NvidiaClient,
-} from './nvidia.js';
+  OPENROUTER_DEFAULT_MODEL,
+  OPENROUTER_DEFAULT_URL,
+  OpenRouterClient,
+} from './openrouter.js';
 import { PrefixStore } from './prefix.js';
 import { handlePollInteraction, PollError } from './poll.js';
 import { ensureToolExecutables, validateTools } from './process.js';
@@ -56,6 +59,7 @@ import {
   SpeechBubbleError,
   SpeechBubbleService,
 } from './speech-bubble.js';
+import { searchWeb } from './web-search.js';
 
 const token = requireEnv('DISCORD_TOKEN');
 const client = new Client({
@@ -70,21 +74,21 @@ const activeTracks = new Map();
 const pendingSearches = new Map();
 const prefixes = new PrefixStore();
 const aiChannels = new AiChannelStore();
-const configuredNvidiaKey = process.env.NVIDIA_API_KEY?.trim();
-const nvidia = new NvidiaClient({
+const configuredOpenRouterKey = process.env.OPENROUTER_API_KEY?.trim();
+const openrouter = new OpenRouterClient({
   apiKey:
-    configuredNvidiaKey && configuredNvidiaKey !== 'your_nvidia_api_key'
-      ? configuredNvidiaKey
+    configuredOpenRouterKey &&
+    configuredOpenRouterKey !== 'your_openrouter_api_key'
+      ? configuredOpenRouterKey
       : '',
-  model: process.env.NVIDIA_MODEL?.trim() || NVIDIA_DEFAULT_MODEL,
-  fallbackModel:
-    process.env.NVIDIA_FALLBACK_MODEL?.trim() ||
-    NVIDIA_DEFAULT_FALLBACK_MODEL,
-  url: process.env.NVIDIA_API_URL?.trim() || NVIDIA_DEFAULT_URL,
-  onFallback: ({ from, to }) => {
-    console.warn(`AI model ${from} unavailable; using ${to}.`);
-  },
+  model: process.env.LLM_MODEL?.trim() || OPENROUTER_DEFAULT_MODEL,
+  url: process.env.OPENROUTER_BASE_URL?.trim() || OPENROUTER_DEFAULT_URL,
+  httpReferer:
+    process.env.OPENROUTER_REFERER?.trim() ||
+    'https://github.com/MOmerTepe/death-by-bot',
 });
+const memory = new LlmMemory();
+const llmConfig = new LlmConfigStore();
 const music = new MusicManager({
   ytDlpPath: paths.ytDlp,
   ffmpegPath: paths.ffmpeg,
@@ -122,10 +126,13 @@ const gifs = new GifService({
   ffprobePath: paths.ffprobe,
   ytDlpPath: paths.ytDlp,
 });
-const assistant = new DiscordAssistant({
-  nvidia,
-  executeAction: executeAiAction,
-  onError: (error) => logUnexpected('AI response failed', error),
+const skills = buildSkills();
+const assistant = new LlmAssistant({
+  openrouter,
+  memory,
+  skills,
+  resolveModel: resolveActiveModel,
+  onError: (error) => logUnexpected('LLM response failed', error),
 });
 
 client.once(Events.ClientReady, (readyClient) => {
@@ -172,12 +179,14 @@ client.on(Events.MessageCreate, async (message) => {
     return;
   }
 
-  if (aiChannels.get(message.guild.id) !== message.channel.id) return;
+  const channelId = message.channel.id;
+  if (aiChannels.get(message.guild.id) !== channelId) return;
+  if (!isMentioned(message)) return;
   await assistant.handle(message).catch((error) => {
-    logUnexpected('AI message failed', error);
+    logUnexpected('LLM message failed', error);
   });
-  if (aiChannels.get(message.guild.id) !== message.channel.id) {
-    assistant.clear(message.channel.id);
+  if (aiChannels.get(message.guild.id) !== channelId) {
+    assistant.clear(channelId);
   }
 });
 
@@ -277,6 +286,16 @@ async function handleSlashCommand(interaction) {
           interaction.options.getChannel('channel') || interaction.channel;
         await enableAiChannel(interaction.guild, channel);
         await respond(interaction, aiChannelEnabledText(channel.id), true);
+        break;
+      }
+      case 'llm-model': {
+        requireAdministrator(interaction.memberPermissions);
+        await handleLlmModel(interaction);
+        break;
+      }
+      case 'llm-ingest': {
+        requireAdministrator(interaction.memberPermissions);
+        await handleLlmIngest(interaction);
         break;
       }
       case 'ping':
@@ -388,139 +407,268 @@ async function handlePrefixCommand(message, command, prefix) {
 async function executeAiAction({ name, arguments: args }, message, { signal } = {}) {
   try {
     requireActiveAiAction(signal);
-    switch (name) {
-      case 'play_music': {
-        const result = await enqueueFrom(
-          message,
-          aiQuery(args.query),
-          aiProvider(args.provider),
-          signal,
-        );
-        return { ok: true, message: addedText(result) };
-      }
-      case 'search_music':
-        await startSearch({
-          query: aiQuery(args.query),
-          source: aiProvider(args.provider),
-          userId: message.author.id,
-          send: (payload) => message.reply(payload),
-          signal,
-        });
-        return { ok: true, message: 'Posted five music choices.' };
-      case 'show_queue':
-        return {
-          ok: true,
-          message: formatQueue(music.getQueue(message.guild.id)),
-        };
-      case 'skip_track': {
-        const track = await music.skip(message.guild.id, message.member);
-        return { ok: true, message: `Skipped ${plainTitle(track.title)}.` };
-      }
-      case 'stop_playback':
-        return {
-          ok: true,
-          message: stoppedText(await music.stop(message.guild.id, message.member)),
-        };
-      case 'leave_voice':
-        await music.leave(message.guild.id, message.member);
-        return { ok: true, message: 'Left the voice channel.' };
-      case 'caption_gif': {
-        requireAttachFiles(message);
-        const source = await resolveCaptionSource(message);
-        const result = await captions.caption(source, args.text, { signal });
-        requireActiveAiAction(signal);
-        await message.reply({
-          content: 'Captioned.',
-          files: [{ attachment: result.buffer, name: result.name }],
-          allowedMentions: { parse: [], repliedUser: false },
-        });
-        return { ok: true, message: 'Posted the captioned GIF.' };
-      }
-      case 'speech_bubble_gif': {
-        requireAttachFiles(message);
-        const source = await resolveCaptionSource(message);
-        const result = await speechBubbles.create(source, { signal });
-        requireActiveAiAction(signal);
-        await message.reply({
-          content: 'Speech-bubble GIF created.',
-          files: [{ attachment: result.buffer, name: result.name }],
-          allowedMentions: { parse: [], repliedUser: false },
-        });
-        return { ok: true, message: 'Posted the speech-bubble GIF.' };
-      }
-      case 'download_media': {
-        requireAttachFiles(message);
-        const { urls, omitted } = parseUrls(String(args.urls || ''));
-        const { results, downloaded, failed } = await downloads.downloadMany(urls, {
-          signal,
-        });
-        requireActiveAiAction(signal);
-        const files = results
-          .filter((result) => result.ok)
-          .map((result) => ({ attachment: result.buffer, name: result.name }));
-        const summary = downloadSummary(downloaded, failed, results, omitted);
-        await message.reply({
-          content: summary,
-          files,
-          allowedMentions: { parse: [], repliedUser: false },
-        });
-        return { ok: true, message: summary };
-      }
-      case 'convert_to_gif': {
-        requireAttachFiles(message);
-        const url = String(args.url || '').trim();
-        const source = url ? { url } : await resolveCaptionSource(message);
-        const result = await gifs.convert(source, { signal });
-        requireActiveAiAction(signal);
-        await message.reply({
-          content: 'Converted.',
-          files: [{ attachment: result.buffer, name: result.name }],
-          allowedMentions: { parse: [], repliedUser: false },
-        });
-        return { ok: true, message: 'Posted the converted GIF.' };
-      }
-      case 'check_latency':
-        return {
-          ok: true,
-          message: `Gateway latency: ${gatewayPing()} ms.`,
-        };
-      case 'send_help':
-        await sendHelp(message.author, prefixes.get(message.guild.id));
-        return { ok: true, message: 'Sent the command list by DM.' };
-      case 'change_prefix': {
-        requireAdministrator(message.member.permissions);
-        await setPrefix(message.guild.id, args.prefix);
-        return {
-          ok: true,
-          message: `Prefix changed to ${String(args.prefix)}.`,
-        };
-      }
-      case 'configure_ai_channel': {
-        requireAdministrator(message.member.permissions);
-        if (args.enabled === false) {
-          await disableAiChannel(message.guild.id, false);
-          return { ok: true, message: 'AI chat disabled for this server.' };
-        }
-        const channelId = String(args.channel_id || '').trim();
-        if (channelId && !/^\d+$/u.test(channelId)) {
-          throw new CommandError('Choose a valid server channel.');
-        }
-        const channel = channelId
-          ? message.guild.channels.cache.get(channelId) ||
-            (await message.guild.channels.fetch(channelId).catch(() => null))
-          : message.channel;
-        if (!channel) throw new CommandError('I could not find that channel.');
-        await enableAiChannel(message.guild, channel, false);
-        return { ok: true, message: aiChannelEnabledText(channel.id) };
-      }
-      default:
-        return { ok: false, error: 'That Discord action is unavailable.' };
-    }
+    const skill = skills.get(name);
+    if (!skill) return { ok: false, error: 'That Discord action is unavailable.' };
+    const result = await skills.execute(name, args, { message, signal });
+    if (signal?.aborted) throw new CommandError('The LLM action was cancelled.');
+    return result;
   } catch (error) {
     if (signal?.aborted) throw error;
-    logUnexpected(`AI ${name} action failed`, error);
+    logUnexpected(`LLM ${name} action failed`, error);
     return { ok: false, error: userError(error) };
   }
+}
+
+function buildSkills() {
+  const registry = new SkillRegistry({ definitions: SKILL_DEFINITIONS });
+
+  registry.register('play_music', async (args, { message, signal }) => {
+    requireActiveAiAction(signal);
+    const result = await enqueueFrom(
+      message,
+      aiQuery(args.query),
+      aiProvider(args.provider),
+      signal,
+    );
+    return { ok: true, message: addedText(result) };
+  });
+
+  registry.register('web_search', async (args, { signal }) => {
+    requireActiveAiAction(signal);
+    const results = await searchWeb(args.query, { signal });
+    return {
+      ok: true,
+      results,
+      message: `Found ${results.length} result${results.length === 1 ? '' : 's'}.`,
+    };
+  });
+
+  registry.register('create_gif', async (args, { message, signal }) => {
+    requireAttachFiles(message);
+    const text = String(args.text || '').trim();
+    if (text) {
+      const source = await resolveCaptionSource(message);
+      const result = await captions.caption(source, text, { signal });
+      requireActiveAiAction(signal);
+      await message.reply({
+        content: 'Captioned.',
+        files: [{ attachment: result.buffer, name: result.name }],
+        allowedMentions: { parse: [], repliedUser: false },
+      });
+      return { ok: true, message: 'Posted the captioned GIF.' };
+    }
+    const url = String(args.url || '').trim();
+    const source = url ? { url } : await resolveCaptionSource(message);
+    const result = await gifs.convert(source, { signal });
+    requireActiveAiAction(signal);
+    await message.reply({
+      content: 'Converted.',
+      files: [{ attachment: result.buffer, name: result.name }],
+      allowedMentions: { parse: [], repliedUser: false },
+    });
+    return { ok: true, message: 'Posted the GIF.' };
+  });
+
+  registry.register('download_media', async (args, { message, signal }) => {
+    requireAttachFiles(message);
+    const { urls, omitted } = parseUrls(String(args.urls || ''));
+    const { results, downloaded, failed } = await downloads.downloadMany(urls, {
+      signal,
+    });
+    requireActiveAiAction(signal);
+    const files = results
+      .filter((result) => result.ok)
+      .map((result) => ({ attachment: result.buffer, name: result.name }));
+    const summary = downloadSummary(downloaded, failed, results, omitted);
+    await message.reply({
+      content: summary,
+      files,
+      allowedMentions: { parse: [], repliedUser: false },
+    });
+    return { ok: true, message: summary };
+  });
+
+  registry.register('create_poll', async (args, { message, signal }) => {
+    requireActiveAiAction(signal);
+    requireSendPolls(message);
+    const poll = buildPollFromArgs(args);
+    await message.channel.send({ poll, allowedMentions: { parse: [] } });
+    return { ok: true, message: 'Created the poll.' };
+  });
+
+  return registry;
+}
+
+const modelModalityCache = new Map();
+
+async function resolveActiveModel(guildId) {
+  const slug = (await llmConfig.getModel(guildId)) || openrouter.model;
+  if (modelModalityCache.has(slug)) {
+    return { slug, isMultimodal: modelModalityCache.get(slug) };
+  }
+  let isMultimodal = slug === OPENROUTER_DEFAULT_MODEL;
+  try {
+    const info = await openrouter.modelInfo(slug);
+    if (info) isMultimodal = info.isMultimodal;
+  } catch {
+    // Keep the slug-based default when the model registry is unreachable.
+  }
+  modelModalityCache.set(slug, isMultimodal);
+  return { slug, isMultimodal };
+}
+
+const SUMMARY_PROMPT =
+  'Summarize the following channel history into a concise, factual memory. ' +
+  'Preserve names, key facts, preferences, and decisions. Use at most 400 words.';
+
+async function summarizeMemory({ summary, events }) {
+  const text = events.map((event) => eventToText(event)).join('\n').slice(0, 12_000);
+  const prior = String(summary || '').trim();
+  const prompt = prior
+    ? `Existing memory summary:\n${prior}\n\nNew messages to merge:\n${text}`
+    : `Messages:\n${text}`;
+  const answer = await openrouter.complete({
+    messages: [
+      { role: 'system', content: SUMMARY_PROMPT },
+      { role: 'user', content: prompt },
+    ],
+  });
+  return String(answer || '').trim();
+}
+
+async function handleLlmModel(interaction) {
+  const subcommand = interaction.options.getSubcommand();
+  if (subcommand === 'list') {
+    await interaction.deferReply({ ephemeral: true });
+    const models = await openrouter.listModels();
+    const current =
+      (await llmConfig.getModel(interaction.guildId)) || openrouter.model;
+    const lines = models.map((model) => {
+      const star = model.id === current ? '★ ' : '';
+      const modality = model.isMultimodal ? 'multimodal' : 'text';
+      const context = model.contextLength
+        ? ` · ${model.contextLength.toLocaleString()} ctx`
+        : '';
+      return `${star}\`${model.id}\` — ${modality}${context}`;
+    });
+    const text = `Current model: \`${current}\`\n\n${models.length} chat models:\n${lines.join('\n')}`;
+    await sendInteractionChunks(interaction, text, { ephemeral: true });
+    return;
+  }
+  if (subcommand === 'set') {
+    await interaction.deferReply({ ephemeral: true });
+    const slug = interaction.options.getString('slug', true).trim();
+    const info = await openrouter.modelInfo(slug);
+    if (!info) {
+      throw new CommandError(
+        `Unknown model \`${slug}\`. Use \`/llm-model list\` to see valid slugs.`,
+      );
+    }
+    const { previous } = await llmConfig.setModel(interaction.guildId, slug);
+    modelModalityCache.set(slug, info.isMultimodal);
+    const suffix =
+      previous && previous !== slug ? ` (was \`${previous}\`)` : '';
+    await interaction.editReply({
+      content: `LLM model set to \`${slug}\`${suffix}.`,
+      allowedMentions: { parse: [] },
+    });
+    return;
+  }
+  throw new CommandError('Use `/llm-model list` or `/llm-model set <slug>`.');
+}
+
+async function handleLlmIngest(interaction) {
+  const channel = interaction.options.getChannel('channel') || interaction.channel;
+  validateAiChannel(interaction.guild, channel);
+  await interaction.deferReply({ ephemeral: true });
+  try {
+    const stats = await ingestChannelHistory(channel, {
+      memory,
+      summarize: summarizeMemory,
+    });
+    const content = `Ingested ${stats.messages} message${
+      stats.messages === 1 ? '' : 's'
+    } from ${stats.users} user${stats.users === 1 ? '' : 's'}${
+      stats.truncated ? ' (bounded by the ingestion limits)' : ''
+    } into memory.`;
+    await interaction.editReply({ content, allowedMentions: { parse: [] } });
+  } catch (error) {
+    const content =
+      error instanceof IngestError
+        ? error.message
+        : 'History ingestion failed. Check the bot log for details.';
+    await interaction.editReply({ content, allowedMentions: { parse: [] } });
+  }
+}
+
+async function sendInteractionChunks(interaction, text, { ephemeral = false } = {}) {
+  const chunks = splitDiscordMessage(text);
+  if (!chunks.length) {
+    await interaction.editReply({
+      content: 'No models found.',
+      allowedMentions: { parse: [] },
+    });
+    return;
+  }
+  await interaction.editReply({
+    content: chunks[0],
+    allowedMentions: { parse: [] },
+  });
+  for (const chunk of chunks.slice(1)) {
+    await interaction.followUp({
+      content: chunk,
+      allowedMentions: { parse: [] },
+      ...(ephemeral ? { ephemeral: true } : {}),
+    });
+  }
+}
+
+function requireSendPolls(message) {
+  if (!message.member?.permissions?.has?.(PermissionFlagsBits.SendPolls)) {
+    throw new CommandError('You need Send Polls permission in this channel.');
+  }
+  const me = message.guild.members.me;
+  if (
+    !me ||
+    !message.channel.permissionsFor(me)?.has(PermissionFlagsBits.SendPolls)
+  ) {
+    throw new CommandError('I need Send Polls permission in this channel.');
+  }
+}
+
+function buildPollFromArgs(args) {
+  const question = String(args.question || '').trim();
+  if (!question) throw new CommandError('A poll question is required.');
+  if ([...question].length > 300) {
+    throw new CommandError('Poll questions cannot exceed 300 characters.');
+  }
+  const options = (Array.isArray(args.options) ? args.options : [])
+    .map((option) => String(option || '').trim())
+    .filter(Boolean);
+  if (options.length < 2 || options.length > 10) {
+    throw new CommandError('A poll needs between 2 and 10 options.');
+  }
+  for (const option of options) {
+    if ([...option].length > 55) {
+      throw new CommandError('Poll options cannot exceed 55 characters.');
+    }
+  }
+  const unique = new Set(options.map((option) => option.toLowerCase()));
+  if (unique.size !== options.length) {
+    throw new CommandError('Every poll option must be different.');
+  }
+  const duration = Number.isInteger(args.duration_hours)
+    ? args.duration_hours
+    : 24;
+  if (duration < 1 || duration > 32 * 24) {
+    throw new CommandError('Poll duration must be between 1 hour and 32 days.');
+  }
+  return {
+    question: { text: question },
+    answers: options.map((text) => ({ text })),
+    duration,
+    allowMultiselect: args.allow_multiselect === true,
+  };
 }
 
 async function enqueueFrom(origin, query, source, signal) {
@@ -699,13 +847,12 @@ function validateAiChannel(guild, channel) {
 }
 
 function aiChannelEnabledText(channelId) {
-  const setup = nvidia.enabled
+  const setup = openrouter.enabled
     ? ''
-    : ' Check `NVIDIA_API_KEY` and the HTTPS `NVIDIA_API_URL`, then restart.';
+    : ' Check `OPENROUTER_API_KEY` and the HTTPS `OPENROUTER_BASE_URL`, then restart.';
   return (
-    `AI chat enabled in <#${channelId}>. Every non-command message, replied-to ` +
-    `text, supported Discord image URL, and recent text context there is sent to ` +
-    `NVIDIA; web queries go to DuckDuckGo.${setup}`
+    `LLM chat enabled in <#${channelId}>. @-mention the bot to talk; ` +
+    `web queries go to DuckDuckGo.${setup}`
   );
 }
 
@@ -900,13 +1047,19 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 try {
   await ensureToolExecutables(paths);
   const versions = await validateTools(paths);
-  await Promise.all([music.init(), prefixes.load(), aiChannels.load()]);
+  await Promise.all([
+    music.init(),
+    prefixes.load(),
+    aiChannels.load(),
+    memory.load(),
+    llmConfig.load(),
+  ]);
   console.log(`Media tools: yt-dlp ${versions.ytDlp}; ${versions.ffmpeg}`);
   console.log(
-    `AI: ${
-      nvidia.enabled
-        ? `${nvidia.model} (fallback ${nvidia.fallbackModel})`
-        : 'disabled (check NVIDIA configuration)'
+    `LLM: ${
+      openrouter.enabled
+        ? `${openrouter.model} via OpenRouter`
+        : 'disabled (check OPENROUTER_API_KEY)'
     }.`,
   );
   await client.login(token);
