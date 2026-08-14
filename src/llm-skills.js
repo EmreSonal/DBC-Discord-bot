@@ -110,6 +110,91 @@ export const SKILL_DEFINITIONS = Object.freeze([
     },
     sideEffect: true,
   },
+  {
+    name: 'music_search',
+    description:
+      'Search YouTube or SoundCloud for music and post a list of results the current user can choose from.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Search terms copied from the current message.',
+        },
+        provider: {
+          type: 'string',
+          enum: ['youtube', 'soundcloud'],
+          description:
+            'The provider named in the current message. Omit when the user does not choose one.',
+        },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    sideEffect: false,
+  },
+  {
+    name: 'queue',
+    description: 'Show the current music queue for this server.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    sideEffect: false,
+  },
+  {
+    name: 'skip',
+    description: 'Skip the currently playing track.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    sideEffect: true,
+  },
+  {
+    name: 'stop',
+    description: 'Stop playback and clear the music queue.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    sideEffect: true,
+  },
+  {
+    name: 'leave',
+    description: 'Make the bot leave the current voice channel.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    sideEffect: true,
+  },
+  {
+    name: 'speechbubble',
+    description:
+      'Turn an attached image/video (or a Discord media URL from the current message) into a speech-bubble GIF, optionally with a caption.',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: {
+          type: 'string',
+          description:
+            'Optional caption text. When set, a captioned result is produced.',
+        },
+        url: {
+          type: 'string',
+          description:
+            'Optional Discord-hosted media URL copied from the current message. Omit when the message has an attachment.',
+        },
+      },
+      additionalProperties: false,
+    },
+    sideEffect: true,
+  },
 ]);
 
 export function toOpenRouterTools(definitions = SKILL_DEFINITIONS) {

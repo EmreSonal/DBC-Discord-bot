@@ -15,6 +15,7 @@ import { AiChannelStore } from './ai-config.js';
 import { LlmAssistant, isMentioned, splitDiscordMessage } from './llm-assistant.js';
 import { LlmConfigStore } from './llm-config.js';
 import { ingestChannelHistory, IngestError } from './llm-ingest.js';
+import { registerSkillHandlers } from './llm-skill-handlers.js';
 import { LlmMemory, eventToText } from './llm-memory.js';
 import { SkillRegistry, SKILL_DEFINITIONS } from './llm-skills.js';
 import {
@@ -33,7 +34,6 @@ import { paths, requireEnv } from './config.js';
 import {
   DownloadError,
   DownloadService,
-  downloadSummary,
   handleDownloadInteraction,
   handleDownloadMessage,
 } from './download.js';
@@ -43,7 +43,7 @@ import {
   handleGifInteraction,
   handleGifMessage,
 } from './gif.js';
-import { MediaError, parseUrls } from './media.js';
+import { MediaError } from './media.js';
 import { MusicError, MusicManager } from './music.js';
 import {
   OPENROUTER_DEFAULT_MODEL,
@@ -59,7 +59,6 @@ import {
   SpeechBubbleError,
   SpeechBubbleService,
 } from './speech-bubble.js';
-import { searchWeb } from './web-search.js';
 
 const token = requireEnv('DISCORD_TOKEN');
 const client = new Client({
@@ -407,81 +406,26 @@ async function handlePrefixCommand(message, command, prefix) {
 
 function buildSkills() {
   const registry = new SkillRegistry({ definitions: SKILL_DEFINITIONS });
-
-  registry.register('play_music', async (args, { message, signal }) => {
-    requireActiveAiAction(signal);
-    const result = await enqueueFrom(
-      message,
-      aiQuery(args.query),
-      aiProvider(args.provider),
-      signal,
-    );
-    return { ok: true, message: addedText(result) };
+  registerSkillHandlers(registry, {
+    music,
+    captions,
+    gifs,
+    speechBubbles,
+    downloads,
+    enqueueFrom,
+    startSearch,
+    formatQueue,
+    trackName,
+    stoppedText,
+    addedText,
+    aiQuery,
+    aiProvider,
+    resolveCaptionSource,
+    requireActiveAiAction,
+    requireAttachFiles,
+    requireSendPolls,
+    buildPollFromArgs,
   });
-
-  registry.register('web_search', async (args, { signal }) => {
-    requireActiveAiAction(signal);
-    const results = await searchWeb(args.query, { signal });
-    return {
-      ok: true,
-      results,
-      message: `Found ${results.length} result${results.length === 1 ? '' : 's'}.`,
-    };
-  });
-
-  registry.register('create_gif', async (args, { message, signal }) => {
-    requireAttachFiles(message);
-    const text = String(args.text || '').trim();
-    if (text) {
-      const source = await resolveCaptionSource(message);
-      const result = await captions.caption(source, text, { signal });
-      requireActiveAiAction(signal);
-      await message.reply({
-        content: 'Captioned.',
-        files: [{ attachment: result.buffer, name: result.name }],
-        allowedMentions: { parse: [], repliedUser: false },
-      });
-      return { ok: true, message: 'Posted the captioned GIF.' };
-    }
-    const url = String(args.url || '').trim();
-    const source = url ? { url } : await resolveCaptionSource(message);
-    const result = await gifs.convert(source, { signal });
-    requireActiveAiAction(signal);
-    await message.reply({
-      content: 'Converted.',
-      files: [{ attachment: result.buffer, name: result.name }],
-      allowedMentions: { parse: [], repliedUser: false },
-    });
-    return { ok: true, message: 'Posted the GIF.' };
-  });
-
-  registry.register('download_media', async (args, { message, signal }) => {
-    requireAttachFiles(message);
-    const { urls, omitted } = parseUrls(String(args.urls || ''));
-    const { results, downloaded, failed } = await downloads.downloadMany(urls, {
-      signal,
-    });
-    requireActiveAiAction(signal);
-    const files = results
-      .filter((result) => result.ok)
-      .map((result) => ({ attachment: result.buffer, name: result.name }));
-    const summary = downloadSummary(downloaded, failed, results, omitted);
-    await message.reply({
-      content: summary,
-      files,
-      allowedMentions: { parse: [], repliedUser: false },
-    });
-    return { ok: true, message: summary };
-  });
-
-  registry.register('create_poll', async (args, { message, signal }) => {
-    requireActiveAiAction(signal);
-    requireSendPolls(message);
-    const poll = buildPollFromArgs(args);
-    await message.channel.send({ poll, allowedMentions: { parse: [] } });
-    return { ok: true, message: 'Created the poll.' };
-  });
-
   return registry;
 }
 

@@ -48,6 +48,16 @@ const NEGATED_ACTIONS = Object.freeze({
     /(?:do not|don(?:'|\u2019)?t|never)\s+(?:please\s+)?(?:download|save|grab|fetch)\b/iu,
   create_poll:
     /(?:do not|don(?:'|\u2019)?t|never)\s+(?:please\s+)?(?:poll|create\s+(?:a\s+)?poll)\b/iu,
+  music_search:
+    /(?:do not|don(?:'|\u2019)?t|never)\s+(?:please\s+)?(?:search|look\s+up|find)\b/iu,
+  skip:
+    /(?:do not|don(?:'|\u2019)?t|never)\s+(?:please\s+)?(?:skip)\b/iu,
+  stop:
+    /(?:do not|don(?:'|\u2019)?t|never)\s+(?:please\s+)?(?:stop)\b/iu,
+  leave:
+    /(?:do not|don(?:'|\u2019)?t|never)\s+(?:please\s+)?(?:leave)\b/iu,
+  speechbubble:
+    /(?:do not|don(?:'|\u2019)?t|never)\b[\s\S]{0,40}\b(?:speech\s*-?\s*bubble)\b/iu,
 });
 
 // Every security-relevant argument field that must originate from the current
@@ -60,6 +70,8 @@ const ARG_FIELDS = Object.freeze({
   create_gif: ['text', 'url'],
   download_media: ['urls'],
   create_poll: ['question', 'options', 'duration_hours', 'allow_multiselect'],
+  music_search: ['query', 'provider'],
+  speechbubble: ['text', 'url'],
 });
 
 const MIME_BY_EXTENSION = {
