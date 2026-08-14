@@ -218,7 +218,8 @@ def main():
             )
 
     report = {
-        "status": "passing" if not failures else "failing",
+        "status": "pass" if not failures else "fail",
+        "passed": not failures,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "tool": "python3",
         "entries_checked": len(ledger),
