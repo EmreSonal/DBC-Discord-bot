@@ -1,4 +1,4 @@
-import { downloadImageDataUrl } from './llm-assistant.js';
+import { downloadImageDataUrlWithBytes } from './llm-assistant.js';
 import {
   ATTACHMENT_DESCRIPTION_MAX_CHARS,
   classifyAttachmentType,
@@ -123,12 +123,14 @@ function truncateChars(value, maxChars) {
 // Downloads and (when a `describeImage` hook is supplied) describes one image
 // attachment through the SSRF-guarded, stream-bounded downloader (M2). Returns
 // a durable-memory entry that always carries at least the metadata fields, plus
-// a short `description` when the model produced one. A failed download or a
-// provider error silently falls back to metadata-only — it never throws and
+// a short `description` when the model produced one and `bytes` = the ACTUAL
+// streamed byte count (never the declared `attachment.size`) so the aggregate
+// ingest budget is charged against what was really read. A failed download or
+// a provider error silently falls back to metadata-only — it never throws and
 // never blocks the ingest.
 async function describeImageAttachment(
   attachment,
-  { maxBytes, fetchImpl, signal, lookupFn, describeImage },
+  { maxBytes, fetchImpl, signal, lookupFn, describeImage, model },
 ) {
   const entry = {
     name: String(attachment?.name ?? 'attachment').slice(0, 255),
@@ -138,16 +140,19 @@ async function describeImageAttachment(
   };
   if (typeof describeImage !== 'function') return entry;
 
-  const dataUrl = await downloadImageDataUrl(attachment, {
+  const downloaded = await downloadImageDataUrlWithBytes(attachment, {
     maxBytes,
     fetchImpl,
     signal,
     lookupFn,
   });
-  if (!dataUrl) return entry;
+  if (!downloaded) return entry;
+
+  // Charge the real streamed byte count against the aggregate budget.
+  if (Number.isFinite(downloaded.bytes)) entry.bytes = downloaded.bytes;
 
   try {
-    const produced = await describeImage(dataUrl, { signal });
+    const produced = await describeImage(downloaded.dataUrl, { signal, model });
     if (typeof produced === 'string' && produced.trim()) {
       entry.description = truncateChars(
         produced.trim(),
@@ -212,6 +217,7 @@ export async function ingestChannelHistory(
   // model-registry round-trip.
   let modelResolved = false;
   let supportsImages = false;
+  let activeModelSlug;
   let imageDescriptions = 0;
   const canDescribeImages = async () => {
     if (!modelResolved) {
@@ -223,6 +229,9 @@ export async function ingestChannelHistory(
         try {
           const resolved = await resolveModel(guildId, downloadSignal);
           supportsImages = Boolean(resolved?.isMultimodal);
+          // Forward the ACTIVE model slug so image descriptions use the
+          // configured model, not the library default (residual #3).
+          activeModelSlug = resolved?.slug;
         } catch {
           supportsImages = false;
         }
@@ -232,6 +241,7 @@ export async function ingestChannelHistory(
   };
 
   const general = [];
+  const users = new Map();
   let count = 0;
   let totalBytes = 0;
   let truncated = false;
@@ -239,6 +249,39 @@ export async function ingestChannelHistory(
   let before;
 
   const timedOut = () => Date.now() - started > timeBoundMs;
+
+  // Races an in-flight async operation (history fetch or memory persistence)
+  // against the ingest deadline and the caller's cancellation signal, so a
+  // stalled operation cannot outlive `timeBoundMs` (residual #2). Rejects with
+  // an IngestError when either source aborts first.
+  const raceWithDeadline = (work) => {
+    if (deadline.signal.aborted || signal?.aborted) {
+      return Promise.reject(new IngestError('History ingestion was cancelled.'));
+    }
+    const pending = work();
+    return new Promise((resolvePromise, rejectPromise) => {
+      const onAbort = () => {
+        cleanup();
+        rejectPromise(new IngestError('History ingestion was cancelled.'));
+      };
+      const cleanup = () => {
+        deadline.signal.removeEventListener('abort', onAbort);
+        signal?.removeEventListener?.('abort', onAbort);
+      };
+      deadline.signal.addEventListener('abort', onAbort, { once: true });
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+      pending.then(
+        (value) => {
+          cleanup();
+          resolvePromise(value);
+        },
+        (error) => {
+          cleanup();
+          rejectPromise(error);
+        },
+      );
+    });
+  };
 
   try {
     while (count < maxMessages) {
@@ -249,7 +292,16 @@ export async function ingestChannelHistory(
       }
       const options = { limit: INGEST_PAGE_SIZE };
       if (before) options.before = before;
-      const page = await channel.messages.fetch(options);
+      let page;
+      try {
+        page = await raceWithDeadline(() => channel.messages.fetch(options));
+      } catch (error) {
+        if (signal?.aborted || deadline.signal.aborted || timedOut()) {
+          truncated = true;
+          break;
+        }
+        throw error;
+      }
       if (!page?.size) break;
       const messages = [...page.values()].sort(
         (left, right) => left.createdTimestamp - right.createdTimestamp,
@@ -298,9 +350,12 @@ export async function ingestChannelHistory(
               signal: downloadSignal,
               lookupFn,
               describeImage: enabled ? describeImage : undefined,
+              model: activeModelSlug,
             });
             if (enabled) imageDescriptions += 1;
-            totalBytes += entry.size ?? 0;
+            // Charge ACTUAL streamed bytes (when downloaded) rather than the
+            // declared `attachment.size`, which can under-declare (residual #4).
+            totalBytes += entry.bytes ?? entry.size ?? 0;
             attachments.push(entry);
             continue;
           }
@@ -367,25 +422,36 @@ export async function ingestChannelHistory(
       if (budgetExhausted) break;
       if (messages.length < INGEST_PAGE_SIZE) break;
     }
+
+    // Discord paginates newest-first, so the pages above were appended
+    // newest-first. Sort into one globally chronological sequence so the newest
+    // message ends up at the tail (recency-weighted memory keeps the tail).
+    general.sort((left, right) => left.ts - right.ts);
+
+    for (const event of general) {
+      if (event.role === 'user' && event.authorId) {
+        if (!users.has(event.authorId)) users.set(event.authorId, []);
+        users.get(event.authorId).push(event);
+      }
+    }
+
+    if (memory && typeof memory.ingest === 'function') {
+      // Persistence is bounded by the same deadline, so a stalled write cannot
+      // exceed `timeBoundMs` either (residual #2).
+      try {
+        await raceWithDeadline(() =>
+          memory.ingest(guildId, { general, users, summarize }),
+        );
+      } catch (error) {
+        if (signal?.aborted || deadline.signal.aborted || timedOut()) {
+          truncated = true;
+        } else {
+          throw error;
+        }
+      }
+    }
   } finally {
     clearTimeout(deadlineTimer);
-  }
-
-  // Discord paginates newest-first, so the pages above were appended
-  // newest-first. Sort into one globally chronological sequence so the newest
-  // message ends up at the tail (recency-weighted memory keeps the tail).
-  general.sort((left, right) => left.ts - right.ts);
-
-  const users = new Map();
-  for (const event of general) {
-    if (event.role === 'user' && event.authorId) {
-      if (!users.has(event.authorId)) users.set(event.authorId, []);
-      users.get(event.authorId).push(event);
-    }
-  }
-
-  if (memory && typeof memory.ingest === 'function') {
-    await memory.ingest(guildId, { general, users, summarize });
   }
 
   return {

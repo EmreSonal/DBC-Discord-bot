@@ -59,7 +59,7 @@ const ARG_FIELDS = Object.freeze({
   web_search: ['query'],
   create_gif: ['text', 'url'],
   download_media: ['urls'],
-  create_poll: ['question', 'options'],
+  create_poll: ['question', 'options', 'duration_hours', 'allow_multiselect'],
 });
 
 const MIME_BY_EXTENSION = {
@@ -124,9 +124,11 @@ async function assertAllowedAttachmentUrl(value, { lookupFn } = {}) {
   return url;
 }
 
-// Streams a response body into a base64 string, aborting as soon as the
+// Streams a response body into base64 bytes, aborting as soon as the
 // cumulative byte count exceeds `maxBytes` so an oversized image is never
-// fully buffered (M1). Returns null when the body is empty or over the cap.
+// fully buffered (M1). Returns `{ base64, bytes }` on success (where `bytes`
+// is the ACTUAL streamed byte count) and null when the body is empty or over
+// the cap.
 async function streamBodyToBase64(body, maxBytes) {
   if (body?.getReader) {
     const reader = body.getReader();
@@ -155,7 +157,10 @@ async function streamBodyToBase64(body, maxBytes) {
         /* already released */
       }
     }
-    return Buffer.concat(chunks).toString('base64');
+    return {
+      base64: Buffer.concat(chunks).toString('base64'),
+      bytes: total,
+    };
   }
   if (body?.[Symbol.asyncIterator]) {
     const chunks = [];
@@ -166,12 +171,19 @@ async function streamBodyToBase64(body, maxBytes) {
       if (total > maxBytes) return null;
       chunks.push(chunk);
     }
-    return Buffer.concat(chunks).toString('base64');
+    return {
+      base64: Buffer.concat(chunks).toString('base64'),
+      bytes: total,
+    };
   }
   return null;
 }
 
-export async function downloadImageDataUrl(
+// Core of the SSRF-guarded, stream-bounded image download (M1/M2). Returns
+// `{ mime, base64, bytes }` on success (bytes = actual streamed length) or
+// null when the origin is not allowed, the response is oversized/empty, or the
+// operation was cancelled.
+async function downloadImageCore(
   attachment,
   { maxBytes, fetchImpl, signal, lookupFn },
 ) {
@@ -189,6 +201,10 @@ export async function downloadImageDataUrl(
     return null;
   }
   if (typeof fetchImpl !== 'function') return null;
+
+  // A signal that is ALREADY aborted must not start a fetch at all
+  // (residual #6): return null before any network work.
+  if (signal?.aborted) return null;
 
   // Origin guard runs BEFORE the fetch (and re-runs on every redirect hop), so
   // a private/loopback/non-allowlisted origin is rejected without any request.
@@ -222,9 +238,9 @@ export async function downloadImageDataUrl(
       if (!response?.ok) return null;
       const declared = Number(response.headers?.get?.('content-length'));
       if (Number.isFinite(declared) && declared > maxBytes) return null;
-      const base64 = await streamBodyToBase64(response.body, maxBytes);
-      if (base64 === null) return null;
-      return `data:${mime};base64,${base64}`;
+      const streamed = await streamBodyToBase64(response.body, maxBytes);
+      if (!streamed) return null;
+      return { mime, base64: streamed.base64, bytes: streamed.bytes };
     }
   } catch {
     return null;
@@ -232,6 +248,24 @@ export async function downloadImageDataUrl(
     clearTimeout(timer);
     signal?.removeEventListener?.('abort', cancel);
   }
+}
+
+export async function downloadImageDataUrl(attachment, options) {
+  const result = await downloadImageCore(attachment, options);
+  if (!result) return null;
+  return `data:${result.mime};base64,${result.base64}`;
+}
+
+// Like `downloadImageDataUrl` but also returns the ACTUAL streamed byte count
+// (used by the ingest aggregate budget so declared `attachment.size` cannot
+// under-declare what was really read — residual #4).
+export async function downloadImageDataUrlWithBytes(attachment, options) {
+  const result = await downloadImageCore(attachment, options);
+  if (!result) return null;
+  return {
+    dataUrl: `data:${result.mime};base64,${result.base64}`,
+    bytes: result.bytes,
+  };
 }
 
 function attachmentMetadata(attachments) {

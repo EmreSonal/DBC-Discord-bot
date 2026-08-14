@@ -116,6 +116,64 @@ export function mechanicalSummary(existing, events) {
   return [base, addition].filter(Boolean).join('\n\n');
 }
 
+const FACT_PREFERENCE =
+  /^\s*i\s+(?:really\s+)?(prefer|like|love|enjoy)\s+(.+?)\s*$/iu;
+const FACT_AVERSION = /^\s*i\s+(?:really\s+)?(dislike|hate)\s+(.+?)\s*$/iu;
+const FACT_FAVORITE =
+  /^\s*my\s+(?:favorite|favourite)\s+(.+?)\s+is\s+(.+?)\s*$/iu;
+
+function cleanFactSubject(value) {
+  return String(value ?? '').trim().replace(/[.!?\s]+$/gu, '');
+}
+
+// Deterministic, minimal fact extraction for the live per-user memory path
+// (no LLM round-trip). Scans recent user messages for simple preference
+// statements and returns normalized, deduplicated facts, so the "Known
+// preferences" block is populated even without a summarizer.
+export function mechanicalFacts(events) {
+  const facts = [];
+  const seen = new Set();
+  for (const event of events) {
+    const text = String(event?.content ?? '').trim();
+    if (!text) continue;
+    const preference = FACT_PREFERENCE.exec(text);
+    const aversion = FACT_AVERSION.exec(text);
+    const favorite = FACT_FAVORITE.exec(text);
+    let fact = null;
+    if (preference) {
+      fact = `prefers ${cleanFactSubject(preference[2])}`;
+    } else if (aversion) {
+      fact = `dislikes ${cleanFactSubject(aversion[2])}`;
+    } else if (favorite) {
+      fact = `prefers ${cleanFactSubject(favorite[2])} (favorite ${cleanFactSubject(favorite[1])})`;
+    }
+    if (!fact) continue;
+    const key = fact.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      facts.push(fact);
+    }
+  }
+  return facts.slice(0, USER_FACTS_MAX);
+}
+
+// Merges freshly-extracted facts into the existing durable list, deduping
+// case-insensitively and keeping the newest additions within USER_FACTS_MAX.
+function mergeFacts(existing, extracted) {
+  const merged = Array.isArray(existing) ? existing.slice() : [];
+  const seen = new Set(merged.map((fact) => String(fact).toLowerCase()));
+  for (const fact of extracted) {
+    const text = truncate(String(fact ?? '').trim(), 500);
+    if (!text) continue;
+    const key = text.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(text);
+    }
+  }
+  return merged.slice(0, USER_FACTS_MAX);
+}
+
 function truncate(value, maxChars) {
   const text = String(value ?? '').trim();
   if ([...text].length <= maxChars) return text;
@@ -228,6 +286,13 @@ export class LlmMemory {
       const file = this.#userFile(guildId, userId);
       const data = await this.#readJson(file, this.#emptyUser());
       data.recent.push(normalized);
+      // Minimal live fact extraction: preference statements in the recent
+      // window become durable facts so the "Known preferences" block is
+      // populated without an LLM round-trip (residual #1).
+      data.facts = mergeFacts(
+        Array.isArray(data.facts) ? data.facts : [],
+        mechanicalFacts(data.recent),
+      );
       // Enforce BOTH the count and the character budget on the hot path.
       // Overflow is folded into the summary (recency-weighted), so a user's
       // recent window can never grow past ~8k chars / ~2k tokens.

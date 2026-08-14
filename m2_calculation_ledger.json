@@ -40,22 +40,22 @@
     "computed_in_python": true
   },
   {
-    "file": "tests/llm-ingest-images.test.js",
-    "constant": "M2 regression test count delta",
-    "value": 4,
+    "file": "tests/llm-ingest-images.test.js + tests/llm-residuals.test.js",
+    "constant": "M2 + re-audit residuals regression test count delta",
+    "value": 12,
     "unit": "tests",
-    "formula": "187 (new) - 183 (baseline)",
-    "expected": 4,
+    "formula": "195 (new) - 183 (baseline)",
+    "expected": 12,
     "verified": true,
     "computed_in_python": true
   },
   {
-    "file": "tests/llm-ingest-images.test.js",
-    "constant": "M2 passing test count delta",
-    "value": 4,
+    "file": "tests/llm-ingest-images.test.js + tests/llm-residuals.test.js",
+    "constant": "M2 + re-audit residuals passing test count delta",
+    "value": 12,
     "unit": "tests",
-    "formula": "176 (new pass) - 172 (baseline pass)",
-    "expected": 4,
+    "formula": "184 (new pass) - 172 (baseline pass)",
+    "expected": 12,
     "verified": true,
     "computed_in_python": true
   },
