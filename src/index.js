@@ -404,21 +404,6 @@ async function handlePrefixCommand(message, command, prefix) {
   }
 }
 
-async function executeAiAction({ name, arguments: args }, message, { signal } = {}) {
-  try {
-    requireActiveAiAction(signal);
-    const skill = skills.get(name);
-    if (!skill) return { ok: false, error: 'That Discord action is unavailable.' };
-    const result = await skills.execute(name, args, { message, signal });
-    if (signal?.aborted) throw new CommandError('The LLM action was cancelled.');
-    return result;
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    logUnexpected(`LLM ${name} action failed`, error);
-    return { ok: false, error: userError(error) };
-  }
-}
-
 function buildSkills() {
   const registry = new SkillRegistry({ definitions: SKILL_DEFINITIONS });
 
