@@ -11,6 +11,7 @@ import {
   resolveCaptionSource,
   sourceFromAttachment,
 } from './caption.js';
+import { DOWNSCALE_STEPS } from './media.js';
 import { runProcess } from './process.js';
 
 const STATIC_IMAGE_TYPES = new Set(['png', 'jpg', 'webp']);
@@ -65,7 +66,7 @@ export function speechBubbleGeometry(width, height) {
   });
 }
 
-export function buildSpeechBubbleFilter(width, height, fps) {
+export function buildSpeechBubbleFilter(width, height, sourceWidth = width, sourceHeight = height) {
   const geometry = speechBubbleGeometry(width, height);
   const {
     centerX,
@@ -88,20 +89,18 @@ export function buildSpeechBubbleFilter(width, height, fps) {
   const arc = `between(X,0,${width - 1})*lte(Y,${curve})`;
   const tail = `between(Y,${tailBaseY},${tailTipY})*gte(X,${leftEdge})*lte(X,${rightEdge})`;
   const alpha = `if(gt(${arc}+${tail},0),0,alpha(X,Y))`;
+  const scale =
+    width < sourceWidth || height < sourceHeight
+      ? `scale=${width}:${height}:flags=lanczos,`
+      : '';
 
   return (
-    `[0:v]fps=${fps},scale=${width}:${height}:flags=lanczos,format=rgba,` +
+    `[0:v]${scale}format=rgba,` +
     `geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${alpha}',split[v0][v1];` +
-    '[v1]palettegen=stats_mode=full:reserve_transparent=1:transparency_color=ffffff[p];' +
-    '[v0][p]paletteuse=dither=sierra2_4a:alpha_threshold=128[out]'
+    '[v1]palettegen=stats_mode=diff:reserve_transparent=1:transparency_color=ffffff[p];' +
+    '[v0][p]paletteuse=dither=bayer:bayer_scale=3:alpha_threshold=128[out]'
   );
 }
-
-const outputDimensions = (sourceWidth, sourceHeight, maxWidth) => {
-  const width = Math.min(maxWidth, sourceWidth);
-  const height = Math.max(1, Math.round((sourceHeight * width) / sourceWidth));
-  return { width, height };
-};
 
 export class SpeechBubbleService {
   constructor({
@@ -162,14 +161,12 @@ export class SpeechBubbleService {
         allowStaticImage: STATIC_IMAGE_TYPES.has(source.type),
       });
 
-      for (const [maxWidth, fps] of [
-        [640, 15],
-        [480, 12],
-      ]) {
+      for (const factor of DOWNSCALE_STEPS) {
         requireActive(signal);
-        const { width, height } = outputDimensions(media.width, media.height, maxWidth);
-        const output = join(directory, `speech-bubble-${maxWidth}.gif`);
-        const filter = buildSpeechBubbleFilter(width, height, fps);
+        const width = factor === 1 ? media.width : Math.max(2, Math.round(media.width * factor));
+        const height = factor === 1 ? media.height : Math.max(2, Math.round(media.height * factor));
+        const output = join(directory, `speech-bubble-${width}.gif`);
+        const filter = buildSpeechBubbleFilter(width, height, media.width, media.height);
         try {
           await this.runner(
             this.ffmpegPath,
@@ -187,8 +184,6 @@ export class SpeechBubbleService {
               '-an',
               '-loop',
               '0',
-              '-gifflags',
-              '-offsetting',
               output,
             ],
             { timeoutMs: 60_000, maxBuffer: 512 * 1024, signal },

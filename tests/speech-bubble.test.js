@@ -38,17 +38,20 @@ test('speech-bubble geometry starts at the corners with a compact downward tail'
 });
 
 test('filter cuts alpha while reserving GIF transparency', () => {
-  const filter = buildSpeechBubbleFilter(320, 180, 12);
+  const filter = buildSpeechBubbleFilter(320, 180);
 
-  assert.match(filter, /scale=320:180/);
+  assert.doesNotMatch(filter, /fps=/);
+  assert.doesNotMatch(filter, /\[0:v\]scale=/);
   assert.match(filter, /format=rgba/);
-  assert.match(filter, /1-pow\(\(X-/);
-  assert.match(filter, /a='if\(gt\(/);
-  assert.match(filter, /alpha\(X,Y\)/);
-  assert.match(filter, /palettegen=.*reserve_transparent=1/);
-  assert.match(filter, /paletteuse=.*alpha_threshold=128/);
-});
+  assert.ok(filter.includes('1-pow((X-'));
+  assert.ok(filter.includes("a='if(gt("));
+  assert.ok(filter.includes('alpha(X,Y)'));
+  assert.match(filter, /palettegen=stats_mode=diff.*reserve_transparent=1/);
+  assert.match(filter, /paletteuse=dither=bayer:bayer_scale=3.*alpha_threshold=128/);
 
+  const downscaled = buildSpeechBubbleFilter(160, 90, 320, 180);
+  assert.match(downscaled, /\[0:v\]scale=160:90/);
+});
 test('service converts a static image to a bounded GIF and cleans temporary files', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'speech-bubble-service-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

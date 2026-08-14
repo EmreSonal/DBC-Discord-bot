@@ -1,6 +1,7 @@
 import { open, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DOWNSCALE_STEPS, parseFrameRate } from './media.js';
 import { runProcess } from './process.js';
 
 export const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
@@ -315,7 +316,7 @@ export async function probeMedia(
         '-v',
         'error',
         '-show_entries',
-        'format=duration:stream=codec_type,width,height',
+        'format=duration:stream=codec_type,width,height,avg_frame_rate',
         '-of',
         'json',
         file,
@@ -346,13 +347,18 @@ export async function probeMedia(
     fail('duration', 'Animated media must be 20 seconds or shorter.');
   }
   if (width * height > MAX_PIXELS) fail('dimensions', 'Media dimensions are too large.');
-  return { width, height, duration: hasDuration ? duration : null };
+  return {
+    width,
+    height,
+    duration: hasDuration ? duration : null,
+    fps: parseFrameRate(video?.avg_frame_rate),
+  };
 }
 
 const filterPath = (path) =>
   path.replaceAll('\\', '/').replaceAll(':', '\\:').replaceAll("'", "\\'");
 
-export function buildCaptionFilter(lines, captionFile, fontFile, width, fps) {
+export function buildCaptionFilter(lines, captionFile, fontFile, width, sourceWidth = width) {
   const longest = Math.max(...lines.map((line) => codePoints(line).length));
   const fontSize = Math.max(12, Math.min(42, Math.floor(width / (longest * 0.62))));
   const lineSpacing = Math.max(2, Math.round(fontSize * 0.15));
@@ -361,10 +367,11 @@ export function buildCaptionFilter(lines, captionFile, fontFile, width, fps) {
     `drawtext=fontfile='${filterPath(fontFile)}':textfile='${filterPath(captionFile)}'` +
     `:expansion=none:fontcolor=black:fontsize=${fontSize}:line_spacing=${lineSpacing}` +
     `:box=1:boxcolor=white:boxw=${width}:boxh=${panel}:text_align=C+M:x=0:y=0`;
+  const scale = width < sourceWidth ? `scale=${width}:-2:flags=lanczos,` : '';
   return (
-    `[0:v]fps=${fps},scale=${width}:-2:flags=lanczos,` +
+    `[0:v]${scale}` +
     `pad=iw:ih+${panel}:0:${panel}:color=white,${draw},split[v0][v1];` +
-    '[v1]palettegen=stats_mode=full[p];[v0][p]paletteuse=dither=sierra2_4a[out]'
+    '[v1]palettegen=stats_mode=diff[p];[v0][p]paletteuse=dither=bayer:bayer_scale=3[out]'
   );
 }
 
@@ -478,14 +485,11 @@ export class CaptionService {
         allowStaticImage: STATIC_IMAGE_TYPES.has(source.type),
       });
 
-      for (const [maxWidth, fps] of [
-        [640, 15],
-        [480, 12],
-      ]) {
+      for (const factor of DOWNSCALE_STEPS) {
         requireActiveCaption(signal);
-        const width = Math.min(maxWidth, media.width);
-        const output = join(directory, `caption-${maxWidth}.gif`);
-        const filter = buildCaptionFilter(lines, captionFile, this.fontPath, width, fps);
+        const width = factor === 1 ? media.width : Math.max(2, Math.round(media.width * factor));
+        const output = join(directory, `caption-${width}.gif`);
+        const filter = buildCaptionFilter(lines, captionFile, this.fontPath, width, media.width);
         try {
           await this.runner(
             this.ffmpegPath,

@@ -26,6 +26,20 @@ import {
   parsePrefixCommand,
 } from './command.js';
 import { paths, requireEnv } from './config.js';
+import {
+  DownloadError,
+  DownloadService,
+  downloadSummary,
+  handleDownloadInteraction,
+  handleDownloadMessage,
+} from './download.js';
+import {
+  GifError,
+  GifService,
+  handleGifInteraction,
+  handleGifMessage,
+} from './gif.js';
+import { MediaError, parseUrls } from './media.js';
 import { MusicError, MusicManager } from './music.js';
 import {
   NVIDIA_DEFAULT_FALLBACK_MODEL,
@@ -98,6 +112,15 @@ const speechBubbles = new SpeechBubbleService({
   ffmpegPath: paths.ffmpeg,
   ffprobePath: paths.ffprobe,
   queue: mediaQueue,
+});
+const downloads = new DownloadService({
+  ytDlpPath: paths.ytDlp,
+  ffmpegPath: paths.ffmpeg,
+});
+const gifs = new GifService({
+  ffmpegPath: paths.ffmpeg,
+  ffprobePath: paths.ffprobe,
+  ytDlpPath: paths.ytDlp,
 });
 const assistant = new DiscordAssistant({
   nvidia,
@@ -213,6 +236,22 @@ async function handleSlashCommand(interaction) {
           onError: (error) => logUnexpected('Speech-bubble command failed', error),
         });
         break;
+      case 'download':
+        if (!interaction.appPermissions?.has(PermissionFlagsBits.AttachFiles)) {
+          throw new CommandError('I need Attach Files permission to download media.');
+        }
+        await handleDownloadInteraction(interaction, downloads, {
+          onError: (error) => logUnexpected('Download command failed', error),
+        });
+        break;
+      case 'gif':
+        if (!interaction.appPermissions?.has(PermissionFlagsBits.AttachFiles)) {
+          throw new CommandError('I need Attach Files permission to create GIFs.');
+        }
+        await handleGifInteraction(interaction, gifs, {
+          onError: (error) => logUnexpected('GIF command failed', error),
+        });
+        break;
       case 'poll':
         await handlePollInteraction(interaction);
         break;
@@ -300,6 +339,20 @@ async function handlePrefixCommand(message, command, prefix) {
       requireAttachFiles(message);
       await handleSpeechBubbleMessage(message, speechBubbles, {
         onError: (error) => logUnexpected('Speech-bubble command failed', error),
+      });
+      break;
+    case 'download':
+      requireAttachFiles(message);
+      await handleDownloadMessage(message, downloads, {
+        prefix: `${prefix}download`,
+        onError: (error) => logUnexpected('Download command failed', error),
+      });
+      break;
+    case 'gif':
+      requireAttachFiles(message);
+      await handleGifMessage(message, gifs, {
+        prefix: `${prefix}gif`,
+        onError: (error) => logUnexpected('GIF command failed', error),
       });
       break;
     case 'prefix':
@@ -394,6 +447,37 @@ async function executeAiAction({ name, arguments: args }, message, { signal } = 
           allowedMentions: { parse: [], repliedUser: false },
         });
         return { ok: true, message: 'Posted the speech-bubble GIF.' };
+      }
+      case 'download_media': {
+        requireAttachFiles(message);
+        const { urls, omitted } = parseUrls(String(args.urls || ''));
+        const { results, downloaded, failed } = await downloads.downloadMany(urls, {
+          signal,
+        });
+        requireActiveAiAction(signal);
+        const files = results
+          .filter((result) => result.ok)
+          .map((result) => ({ attachment: result.buffer, name: result.name }));
+        const summary = downloadSummary(downloaded, failed, results, omitted);
+        await message.reply({
+          content: summary,
+          files,
+          allowedMentions: { parse: [], repliedUser: false },
+        });
+        return { ok: true, message: summary };
+      }
+      case 'convert_to_gif': {
+        requireAttachFiles(message);
+        const url = String(args.url || '').trim();
+        const source = url ? { url } : await resolveCaptionSource(message);
+        const result = await gifs.convert(source, { signal });
+        requireActiveAiAction(signal);
+        await message.reply({
+          content: 'Converted.',
+          files: [{ attachment: result.buffer, name: result.name }],
+          allowedMentions: { parse: [], repliedUser: false },
+        });
+        return { ok: true, message: 'Posted the converted GIF.' };
       }
       case 'check_latency':
         return {
@@ -751,6 +835,9 @@ function userError(error) {
     error instanceof CaptionError ||
     error instanceof SpeechBubbleError ||
     error instanceof PollError ||
+    error instanceof DownloadError ||
+    error instanceof GifError ||
+    error instanceof MediaError ||
     error instanceof CommandError
   ) {
     return error.message;
@@ -764,7 +851,10 @@ function logUnexpected(label, error) {
     !(error instanceof CommandError) &&
     !(error instanceof CaptionError) &&
     !(error instanceof SpeechBubbleError) &&
-    !(error instanceof PollError)
+    !(error instanceof PollError) &&
+    !(error instanceof DownloadError) &&
+    !(error instanceof GifError) &&
+    !(error instanceof MediaError)
   ) {
     console.error(`${label}:`, error);
   }

@@ -218,6 +218,7 @@ test('probe enforces animated duration and decoded dimensions', async () => {
     width: 640,
     height: 480,
     duration: 20,
+    fps: null,
   });
 
   await assert.rejects(
@@ -248,7 +249,7 @@ test('probe enforces animated duration and decoded dimensions', async () => {
   await assert.rejects(probeMedia('input.gif', 'ffprobe', staticRunner), /20 seconds/);
   assert.deepEqual(
     await probeMedia('input.png', 'ffprobe', staticRunner, { allowStaticImage: true }),
-    { width: 800, height: 600, duration: null },
+    { width: 800, height: 600, duration: null, fps: null },
   );
 });
 
@@ -258,15 +259,15 @@ test('filter adds a caption panel and GIF palette without embedding user text', 
     'C:\\Temp\\caption.txt',
     'C:\\Windows\\Fonts\\arialbd.ttf',
     640,
-    15,
   );
   assert.match(filter, /pad=.*color=white/);
   assert.match(filter, /fontcolor=black/);
   assert.match(filter, /expansion=none/);
   assert.match(filter, /boxw=640:boxh=\d+:text_align=C\+M:x=0:y=0/);
   assert.doesNotMatch(filter, /text_w/);
-  assert.match(filter, /palettegen/);
-  assert.match(filter, /paletteuse/);
+  assert.match(filter, /palettegen=stats_mode=diff/);
+  assert.match(filter, /paletteuse=dither=bayer:bayer_scale=3/);
+  assert.doesNotMatch(filter, /fps=/);
   assert.doesNotMatch(filter, /quoted: text/);
 });
 
@@ -280,7 +281,7 @@ test('queue permits one active and five waiting jobs', async () => {
   assert.deepEqual(await Promise.all([first, ...waiting]), ['first', 0, 1, 2, 3, 4]);
 });
 
-test('service retries a large render and removes its job directory', async (t) => {
+test('service downscales a large render and removes its job directory', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'caption-service-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const renders = [];
@@ -296,7 +297,7 @@ test('service retries a large render and removes its job directory', async (t) =
     const output = args.at(-1);
     renders.push(args);
     await writeFile(output, 'GIF89a');
-    if (output.includes('640')) await truncate(output, MAX_MEDIA_BYTES + 1);
+    if (output.includes('-800')) await truncate(output, MAX_MEDIA_BYTES + 1);
     return { stdout: '', stderr: '' };
   };
   const service = new CaptionService({
@@ -312,8 +313,13 @@ test('service retries a large render and removes its job directory', async (t) =
   assert.equal(result.buffer.toString(), 'GIF89a');
   assert.equal(renders.length, 2);
   assert.ok(renders[0].includes('-loop'));
-  assert.match(renders[0][renders[0].indexOf('-filter_complex') + 1], /scale=640/);
-  assert.match(renders[1][renders[1].indexOf('-filter_complex') + 1], /scale=480/);
+  const firstFilter = renders[0][renders[0].indexOf('-filter_complex') + 1];
+  const secondFilter = renders[1][renders[1].indexOf('-filter_complex') + 1];
+  assert.doesNotMatch(firstFilter, /fps=/);
+  assert.doesNotMatch(firstFilter, /\[0:v\]scale=/);
+  assert.match(firstFilter, /palettegen=stats_mode=diff/);
+  assert.match(firstFilter, /paletteuse=dither=bayer:bayer_scale=3/);
+  assert.match(secondFilter, /\[0:v\]scale=680:-2/);
   assert.deepEqual(await readdir(directory), []);
 });
 
@@ -348,7 +354,7 @@ test('service accepts a static PNG and returns a GIF', async (t) => {
   assert.equal(result.buffer.toString(), 'GIF89a');
   assert.equal(result.name, 'caption.gif');
   assert.equal(result.contentType, 'image/gif');
-  assert.match(renderArgs.at(-1), /caption-640\.gif$/u);
+  assert.match(renderArgs.at(-1), /caption-320\.gif$/u);
   assert.deepEqual(await readdir(directory), []);
 });
 
@@ -374,7 +380,9 @@ test('service removes temporary files after processing failure', async (t) => {
     tmpDir: directory,
   });
   await assert.rejects(service.caption({ url: discordGif, type: 'gif' }, 'hello'), /Could not/);
-  assert.match(renderFilter, /scale=100/);
+  assert.match(renderFilter, /pad=.*color=white/);
+  assert.doesNotMatch(renderFilter, /\[0:v\]scale=/);
+  assert.match(renderFilter, /stats_mode=diff/);
   assert.deepEqual(await readdir(directory), []);
 });
 
