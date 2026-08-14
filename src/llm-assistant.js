@@ -1,4 +1,5 @@
 import { OpenRouterError } from './openrouter.js';
+import { assertPublicHttpUrl } from './media.js';
 import {
   classifyAttachmentType,
   eventToText,
@@ -94,14 +95,93 @@ function authorName(message) {
   );
 }
 
-async function downloadImageDataUrl(attachment, { maxBytes, fetchImpl, signal }) {
-  const url = [attachment?.url, attachment?.proxyURL].find(
+// Discord CDN origins are the only hosts trusted for the live multimodal
+// attachment fetch (M1). Any other host — even a public-looking one — is
+// untrusted and must pass the full SSRF guard before a single byte is fetched.
+const DISCORD_CDN_HOSTS = new Set(['cdn.discordapp.com', 'media.discordapp.net']);
+const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
+const MAX_ATTACHMENT_REDIRECTS = 5;
+
+// Validates an attachment URL origin BEFORE any fetch. Discord CDN hosts are
+// allowlisted outright; any other host must pass the public-address guard
+// (`assertPublicHttpUrl`), which rejects private/loopback/reserved literal IPs,
+// DNS resolutions to non-public addresses, and credential-embedded URLs.
+// Returns the parsed URL, or null when the origin is not allowed.
+async function assertAllowedAttachmentUrl(value, { lookupFn } = {}) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.username || url.password) return null;
+  if (DISCORD_CDN_HOSTS.has(url.hostname.toLowerCase())) return url;
+  try {
+    await assertPublicHttpUrl(value, { lookupFn });
+  } catch {
+    return null;
+  }
+  return url;
+}
+
+// Streams a response body into a base64 string, aborting as soon as the
+// cumulative byte count exceeds `maxBytes` so an oversized image is never
+// fully buffered (M1). Returns null when the body is empty or over the cap.
+async function streamBodyToBase64(body, maxBytes) {
+  if (body?.getReader) {
+    const reader = body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = Buffer.from(value);
+        total += chunk.length;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            /* already closed */
+          }
+          return null;
+        }
+        chunks.push(chunk);
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        /* already released */
+      }
+    }
+    return Buffer.concat(chunks).toString('base64');
+  }
+  if (body?.[Symbol.asyncIterator]) {
+    const chunks = [];
+    let total = 0;
+    for await (const chunkValue of body) {
+      const chunk = Buffer.from(chunkValue);
+      total += chunk.length;
+      if (total > maxBytes) return null;
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks).toString('base64');
+  }
+  return null;
+}
+
+export async function downloadImageDataUrl(
+  attachment,
+  { maxBytes, fetchImpl, signal, lookupFn },
+) {
+  const rawUrl = [attachment?.url, attachment?.proxyURL].find(
     (value) => typeof value === 'string' && value.startsWith('https://'),
   );
   const name = String(attachment?.name ?? '').toLowerCase();
   const mime = MIME_BY_EXTENSION[fileExtension(name)] ||
     String(attachment?.contentType || '').toLowerCase().split(';')[0];
-  if (!url || !mime?.startsWith('image/')) return null;
+  if (!rawUrl || !mime?.startsWith('image/')) return null;
   if (
     Number.isFinite(attachment?.size) &&
     attachment.size > maxBytes
@@ -110,6 +190,11 @@ async function downloadImageDataUrl(attachment, { maxBytes, fetchImpl, signal })
   }
   if (typeof fetchImpl !== 'function') return null;
 
+  // Origin guard runs BEFORE the fetch (and re-runs on every redirect hop), so
+  // a private/loopback/non-allowlisted origin is rejected without any request.
+  let current = await assertAllowedAttachmentUrl(rawUrl, { lookupFn });
+  if (!current) return null;
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30_000);
   timer.unref?.();
@@ -117,14 +202,30 @@ async function downloadImageDataUrl(attachment, { maxBytes, fetchImpl, signal })
   signal?.addEventListener?.('abort', cancel, { once: true });
 
   try {
-    const response = await fetchImpl(url, { signal: controller.signal });
-    if (!response?.ok) return null;
-    const declared = Number(response.headers?.get?.('content-length'));
-    if (Number.isFinite(declared) && declared > maxBytes) return null;
-    const arrayBuffer = await response.arrayBuffer();
-    if (arrayBuffer.byteLength > maxBytes) return null;
-    const base64 = Buffer.from(arrayBuffer).toString('base64');
-    return `data:${mime};base64,${base64}`;
+    for (let redirects = 0; ; redirects += 1) {
+      const response = await fetchImpl(current.href, {
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+      if (REDIRECT_STATUS.has(response?.status)) {
+        if (redirects >= MAX_ATTACHMENT_REDIRECTS) return null;
+        const location = response.headers?.get?.('location');
+        if (!location) return null;
+        const next = await assertAllowedAttachmentUrl(
+          new URL(location, current).href,
+          { lookupFn },
+        );
+        if (!next) return null;
+        current = next;
+        continue;
+      }
+      if (!response?.ok) return null;
+      const declared = Number(response.headers?.get?.('content-length'));
+      if (Number.isFinite(declared) && declared > maxBytes) return null;
+      const base64 = await streamBodyToBase64(response.body, maxBytes);
+      if (base64 === null) return null;
+      return `data:${mime};base64,${base64}`;
+    }
   } catch {
     return null;
   } finally {
@@ -149,7 +250,7 @@ function attachmentMetadata(attachments) {
 // replied-to text and (when the active model is multimodal) image data URIs.
 export async function buildUserContent(
   message,
-  { supportsImages, fetchImpl = globalThis.fetch, signal } = {},
+  { supportsImages, fetchImpl = globalThis.fetch, signal, lookupFn } = {},
 ) {
   let reference = null;
   if (message?.reference && typeof message.fetchReference === 'function') {
@@ -181,6 +282,7 @@ export async function buildUserContent(
         maxBytes: MAX_IMAGE_ATTACHMENT_BYTES,
         fetchImpl,
         signal,
+        lookupFn,
       });
       if (dataUrl) {
         imageParts.push({

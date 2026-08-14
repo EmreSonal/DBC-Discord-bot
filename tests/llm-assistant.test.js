@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   LlmAssistant,
   buildUserContent,
+  downloadImageDataUrl,
   isMentioned,
   splitDiscordMessage,
 } from '../src/llm-assistant.js';
@@ -83,8 +84,22 @@ test('buildUserContent embeds image data URI for multimodal models', async () =>
   const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
   const fetchImpl = async () => ({
     ok: true,
+    status: 200,
     headers: { get: () => String(bytes.length) },
-    arrayBuffer: async () => bytes.buffer,
+    body: {
+      getReader: () => {
+        let sent = false;
+        return {
+          read: async () => {
+            if (sent) return { done: true, value: undefined };
+            sent = true;
+            return { done: false, value: bytes };
+          },
+          cancel: async () => {},
+          releaseLock: () => {},
+        };
+      },
+    },
   });
   const message = mockMessage({
     content: 'what is this?',
@@ -286,3 +301,97 @@ function emptyMemory() {
     rememberUser: async () => {},
   };
 }
+
+// ---- M1: SSRF guard + stream-bounded live attachment fetch --------------
+
+test('M1: non-allowlisted private origin is rejected without fetching', async () => {
+  let fetchCount = 0;
+  const fetchImpl = async () => {
+    fetchCount += 1;
+    throw new Error('must not fetch a private origin');
+  };
+  const message = mockMessage({
+    content: 'look at this',
+    attachments: [
+      { name: 'p.png', contentType: 'image/png', size: 10, url: 'https://127.0.0.1/secret.png' },
+    ],
+  });
+  const { content } = await buildUserContent(message, { supportsImages: true, fetchImpl });
+  assert.equal(fetchCount, 0, 'private origin must be rejected before fetch');
+  assert.equal(typeof content, 'string', 'attachment falls back to metadata-only text');
+  assert.match(content, /ATTACHMENTS:/);
+});
+
+test('M1: non-allowlisted host resolving to a private address is rejected without fetching', async () => {
+  let fetchCount = 0;
+  const fetchImpl = async () => {
+    fetchCount += 1;
+    throw new Error('must not fetch a DNS-resolved private origin');
+  };
+  const lookupFn = async () => [{ address: '10.0.0.5', family: 4 }];
+  const message = mockMessage({
+    content: 'look at this',
+    attachments: [
+      { name: 'p.png', contentType: 'image/png', size: 10, url: 'https://internal.example.com/p.png' },
+    ],
+  });
+  const { content } = await buildUserContent(message, {
+    supportsImages: true,
+    fetchImpl,
+    lookupFn,
+  });
+  assert.equal(fetchCount, 0, 'non-allowlisted host must be SSRF-guarded before fetch');
+  assert.equal(typeof content, 'string');
+});
+
+test('M1: oversized body is aborted mid-stream, not fully buffered', async () => {
+  const chunk = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const chunks = [chunk, chunk, chunk, chunk];
+  let reads = 0;
+  const body = {
+    getReader: () => ({
+      read: async () => {
+        reads += 1;
+        return reads <= chunks.length
+          ? { done: false, value: chunks[reads - 1] }
+          : { done: true, value: undefined };
+      },
+      cancel: async () => {},
+      releaseLock: () => {},
+    }),
+  };
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    body,
+  });
+  const result = await downloadImageDataUrl(
+    { name: 'big.png', contentType: 'image/png', url: 'https://cdn.discordapp.com/big.png' },
+    { maxBytes: 10, fetchImpl },
+  );
+  assert.equal(result, null);
+  assert.equal(reads, 2, 'must abort once cumulative bytes exceed the cap, not read the rest');
+});
+
+test('M1: redirect to a non-allowlisted origin is rejected', async () => {
+  let fetchCount = 0;
+  const fetchImpl = async (url) => {
+    fetchCount += 1;
+    if (url.includes('cdn.discordapp.com')) {
+      return {
+        ok: true,
+        status: 302,
+        headers: { get: (name) => (name === 'location' ? 'https://169.254.169.254/meta.png' : null) },
+        body: null,
+      };
+    }
+    throw new Error('must not follow a redirect to a private origin');
+  };
+  const result = await downloadImageDataUrl(
+    { name: 'r.png', contentType: 'image/png', url: 'https://cdn.discordapp.com/r.png' },
+    { maxBytes: 1024, fetchImpl },
+  );
+  assert.equal(result, null);
+  assert.equal(fetchCount, 1, 'the redirect target must never be fetched');
+});

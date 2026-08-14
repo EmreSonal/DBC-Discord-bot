@@ -1,0 +1,42 @@
+[
+  {
+    "file": "src/llm-assistant.js",
+    "constant": "MAX_IMAGE_ATTACHMENT_BYTES",
+    "value": 10485760,
+    "unit": "bytes",
+    "formula": "10 * 1024 * 1024",
+    "expected": 10485760,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "tests/llm-assistant.test.js",
+    "constant": "M1 regression test count delta",
+    "value": 4,
+    "unit": "tests",
+    "formula": "183 (new) - 179 (baseline)",
+    "expected": 4,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "tests/llm-assistant.test.js",
+    "constant": "M1 passing test count delta",
+    "value": 4,
+    "unit": "tests",
+    "formula": "172 (new pass) - 168 (baseline pass)",
+    "expected": 4,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "verification_report.json",
+    "constant": "project numeric gate still passing (15/15)",
+    "value": 1,
+    "unit": "bool",
+    "formula": "status==pass and 15 checked == 15 verified",
+    "expected": 1,
+    "verified": true,
+    "computed_in_python": true
+  }
+]
