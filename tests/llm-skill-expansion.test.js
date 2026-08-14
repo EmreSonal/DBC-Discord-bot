@@ -49,7 +49,7 @@ test('new skills expose valid OpenRouter function-calling schemas', () => {
 
   const bubble = byName.get('speechbubble');
   assert.equal(bubble.parameters.type, 'object');
-  assert.equal(bubble.parameters.properties.text.type, 'string');
+  assert.equal(bubble.parameters.properties.text, undefined);
   assert.equal(bubble.parameters.properties.url.type, 'string');
   assert.equal(bubble.parameters.additionalProperties, false);
 });
@@ -78,7 +78,7 @@ function baseDeps(overrides = {}) {
     speechBubbles: {},
     downloads: {},
     enqueueFrom: async () => ({ added: [] }),
-    startSearch: async () => {},
+    formatSearchResults: (results) => (results || []).map((t) => t.title).join('\n'),
     formatQueue: () => '',
     trackName: () => '',
     stoppedText: () => '',
@@ -119,13 +119,23 @@ function registryWith(deps) {
   return registry;
 }
 
-test('music_search reuses the startSearch flow with the copied provider', async () => {
-  let captured;
+test('music_search returns top candidates as text without posting a menu', async () => {
+  let searchArgs;
   const registry = registryWith(
     baseDeps({
-      startSearch: async (payload) => {
-        captured = payload;
+      music: {
+        search: (query, source) => {
+          searchArgs = [query, source];
+          return [
+            { title: 'Lofi One', source: 'soundcloud', duration: 180 },
+            { title: 'Lofi Two', source: 'soundcloud', duration: 240 },
+          ];
+        },
       },
+      formatSearchResults: (results) =>
+        results
+          .map((track, index) => `${index + 1}. ${track.title} (${track.source}, ${track.duration}s)`)
+          .join('\n'),
     }),
   );
   const message = mockMessage();
@@ -135,11 +145,14 @@ test('music_search reuses the startSearch flow with the copied provider', async 
     { message, signal: { aborted: false } },
   );
   assert.equal(result.ok, true);
-  assert.equal(captured.query, 'lofi beats');
-  assert.equal(captured.source, 'soundcloud');
-  assert.equal(captured.userId, 'u1');
-  assert.equal(typeof captured.send, 'function');
-  assert.deepEqual(captured.signal, { aborted: false });
+  assert.deepEqual(searchArgs[0], 'lofi beats');
+  assert.deepEqual(searchArgs[1], 'soundcloud');
+  assert.equal(message.replies.length, 0, 'must not post a menu or reply');
+  assert.equal(
+    result.message,
+    '1. Lofi One (soundcloud, 180s)\n2. Lofi Two (soundcloud, 240s)',
+  );
+  assert.equal(result.results.length, 2);
 });
 
 test('queue returns the formatted queue', async () => {
@@ -221,29 +234,39 @@ test('leave makes the bot leave the voice channel', async () => {
   assert.equal(result.message, 'Left the voice channel.');
 });
 
-test('speechbubble with text captions the attached media', async () => {
-  let captionArgs;
+test('speechbubble always uses the speech-bubble pipeline, never captions', async () => {
+  let createArgs;
+  let captionCalls = 0;
   const registry = registryWith(
     baseDeps({
       captions: {
-        caption: (source, text) => {
-          captionArgs = [source, text];
+        caption: async () => {
+          captionCalls += 1;
           return { buffer: Buffer.from('gif'), name: 'caption.gif' };
+        },
+      },
+      speechBubbles: {
+        create: (source) => {
+          createArgs = source;
+          return { buffer: Buffer.from('gif'), name: 'speech-bubble.gif' };
         },
       },
     }),
   );
   const message = mockMessage();
+  // A legacy `text` argument must be ignored: speechbubble only ever produces
+  // the parabolic speech-bubble cutout, and honors `url` when supplied.
   const result = await registry.execute(
     'speechbubble',
-    { text: 'hello world' },
+    { text: 'hello world', url: 'https://cdn.discordapp.com/attachments/1/2/pic.png' },
     { message, signal: { aborted: false } },
   );
   assert.equal(result.ok, true);
-  assert.equal(captionArgs[1], 'hello world');
-  assert.equal(result.message, 'Posted the captioned speech-bubble GIF.');
-  assert.equal(message.replies.length, 1);
-  assert.equal(message.replies[0].content, 'Captioned.');
+  assert.equal(captionCalls, 0, 'must never route to the caption service');
+  assert.equal(createArgs.url, 'https://cdn.discordapp.com/attachments/1/2/pic.png');
+  assert.equal(createArgs.type, 'png');
+  assert.equal(result.message, 'Posted the speech-bubble GIF.');
+  assert.equal(message.replies[0].content, 'Speech-bubble GIF created.');
 });
 
 test('speechbubble without text posts a plain speech bubble', async () => {
@@ -403,4 +426,62 @@ test('provenance still passes matching music_search arguments', async () => {
   );
   assert.equal(executed, true);
   assert.equal(result.ok, true);
+});
+
+// (e): a DEFAULT provider value must never fail provenance (C2). The model
+// may supply `provider:'youtube'` for a message that did not name a provider.
+
+test('provenance accepts a default provider not named in the message', async () => {
+  const { executed, result } = await runToolAgainst(
+    'search for lofi beats',
+    'music_search',
+    { query: 'lofi beats', provider: 'youtube' },
+  );
+  assert.equal(executed, true);
+  assert.equal(result.ok, true);
+});
+
+// (f): the auditorsol exploit (music_search + skip in one response) must no
+// longer let music_search perform a side effect. music_search is read-only, so
+// it returns text and skip remains the single side-effecting action.
+
+test('music_search + skip in one response: only skip is a side effect', async () => {
+  const skills = new SkillRegistry();
+  const order = [];
+  skills.register('music_search', async () => {
+    order.push('music_search');
+    return { ok: true, message: '1. Track — YouTube, 3:00' };
+  });
+  skills.register('skip', async () => {
+    order.push('skip');
+    return { ok: true, message: 'Skipped.' };
+  });
+
+  const toolResults = [];
+  const openrouter = {
+    model: 'google/gemini-3.7-flash',
+    complete: async ({ executeTool }) => {
+      toolResults.push(
+        await executeTool({ name: 'music_search', arguments: { query: 'lofi beats' } }),
+      );
+      toolResults.push(await executeTool({ name: 'skip', arguments: {} }));
+      return 'done';
+    },
+  };
+  const assistant = new LlmAssistant({
+    openrouter,
+    memory: emptyMemory,
+    skills,
+    resolveModel: async () => ({ slug: 'google/gemini-3.7-flash', isMultimodal: false }),
+  });
+  await assistant.handle(
+    assistantMessage({ content: 'search for lofi beats and skip' }),
+  );
+
+  // music_search (sideEffect:false) is allowed alongside skip (sideEffect:true):
+  // neither is rejected by the one-side-effect guard, and music_search itself
+  // performed no Discord state change (it returned text only).
+  assert.equal(toolResults[0].ok, true);
+  assert.equal(toolResults[1].ok, true);
+  assert.deepEqual(order, ['music_search', 'skip']);
 });

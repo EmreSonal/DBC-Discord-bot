@@ -413,7 +413,7 @@ function buildSkills() {
     speechBubbles,
     downloads,
     enqueueFrom,
-    startSearch,
+    formatSearchResults,
     formatQueue,
     trackName,
     stoppedText,
@@ -902,6 +902,20 @@ function formatQueue({ current, upcoming }) {
   );
   if (upcoming.length > 10) lines.push(`…and ${upcoming.length - 10} more.`);
   return lines.join('\n');
+}
+
+// Read-only music_search result text: top-5 candidates with title, provider,
+// and duration. No menu is posted and no pending-search state is written, so
+// this skill stays a pure sideEffect:false tool.
+function formatSearchResults(results) {
+  const tracks = (Array.isArray(results) ? results : []).slice(0, 5);
+  if (!tracks.length) return 'No matching tracks were found.';
+  return tracks
+    .map(
+      (track, index) =>
+        `${index + 1}. ${trackName(track)} — ${providerName(track.source)}, ${formatDuration(track.duration)}`,
+    )
+    .join('\n');
 }
 
 function addedText(result) {

@@ -4,7 +4,9 @@ system against the constants in the source files, then writes an auditable
 calculation ledger and a verification report.
 
 Every material number is computed here (never by hand) and tied back to its
-source file/constant, original unit, and formula.
+exact source `file:line`, the original source expression, an explicit
+assumption, and an explicit tolerance. The verifier REQUIRES those provenance
+fields on every entry before it reports a passing status.
 """
 import json
 import re
@@ -15,207 +17,232 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 
-# Expected derived values (computed below, not hardcoded as magic numbers).
+# Independent unit definitions (the reference basis for every derived value).
 MIB = 1024 * 1024
+KIB = 1024
+
+# Provenance fields that every ledger entry MUST carry. Missing/empty entries
+# fail the verification regardless of numeric agreement.
+REQUIRED_FIELDS = (
+    "source",
+    "constant",
+    "original",
+    "value",
+    "unit",
+    "formula",
+    "assumptions",
+    "tolerance",
+    "expected",
+)
 
 
-def read_constants(relpath, names):
-    """Extract `export const NAME = <value>;` from a source file."""
-    text = (SRC / relpath).read_text(encoding="utf-8")
-    out = {}
-    for name in names:
-        m = re.search(rf"export const {name}\s*=\s*([^;]+);", text)
-        if not m:
-            raise SystemExit(f"constant {name} not found in {relpath}")
-        raw = m.group(1).strip()
-        # Evaluate numeric literals with underscores and simple arithmetic.
-        out[name] = eval(raw.replace("_", ""), {"__builtins__": {}}, {})
-    return out
+def read_constant(relpath, name):
+    """Extract `export const NAME = <value>;` plus its exact 1-based line
+    number and the original expression text from a source file."""
+    text = (ROOT / relpath).read_text(encoding="utf-8")
+    pattern = rf"export const {name}\s*=\s*([^;\r\n]+);"
+    match = re.search(pattern, text)
+    if not match:
+        raise SystemExit(f"constant {name} not found in {relpath}")
+    raw = match.group(1).strip()
+    line = text.count("\n", 0, match.start()) + 1
+    # Evaluate numeric literals with underscores and simple arithmetic only.
+    value = eval(raw.replace("_", ""), {"__builtins__": {}}, {})
+    return {"value": value, "line": line, "raw": raw}
 
 
 def main():
-    mem = read_constants(
-        "llm-memory.js",
-        [
-            "GENERAL_MEMORY_MAX_TOKENS",
-            "GENERAL_MEMORY_MAX_CHARS",
-            "GENERAL_RECENT_MAX_CHARS",
-            "GENERAL_RECENT_KEEP",
-            "GENERAL_SUMMARY_MAX_CHARS",
-            "USER_RECENT_MAX",
-            "USER_RECENT_MAX_CHARS",
-            "USER_SUMMARY_MAX_CHARS",
-            "USER_FACTS_MAX",
-        ],
-    )
-    ingest = read_constants(
-        "llm-ingest.js",
-        [
-            "INGEST_PAGE_SIZE",
-            "INGEST_MAX_MESSAGES",
+    # Each spec: (file, constant, unit, formula, assumptions, tolerance,
+    # expected). `expected` is the independently recomputed reference value;
+    # `tolerance` is the explicit acceptable absolute deviation (0 = exact).
+    specs = [
+        (
+            "src/llm-ingest.js",
             "INGEST_MAX_ATTACHMENT_BYTES",
-            "INGEST_MAX_TOTAL_BYTES",
-            "INGEST_TIME_BOUND_MS",
-            "INGEST_MAX_TEXT_BYTES",
-        ],
-    )
-    assistant = read_constants(
-        "llm-assistant.js",
-        [
-            "MAX_CONCURRENT_REQUESTS",
-            "REQUEST_TIMEOUT_MS",
-            "MAX_TOOL_ROUNDS",
-            "MAX_TOOL_CALLS",
+            "bytes",
+            "10 * 1024 * 1024",
+            "1 MiB = 1024 * 1024 bytes; per-attachment ingest budget is a hard cap",
+            0,
+            10 * MIB,
+        ),
+        (
+            "src/llm-assistant.js",
             "MAX_IMAGE_ATTACHMENT_BYTES",
-            "CHANNEL_CONTEXT_MAX_EVENTS",
-            "CHANNEL_CONTEXT_MAX_CHARS",
-        ],
-    )
-
-    # Derived formulas (all computed here).
-    derived = {
-        "10 MiB in bytes": 10 * MIB,
-        "64 MiB in bytes": 64 * MIB,
-        "90 seconds in ms": 90 * 1000,
-        "120 seconds in ms": 120 * 1000,
-        "6k tokens @ 4 chars/token": 6000 * 4,
-        "512 KiB in bytes": 512 * 1024,
-        "1000 msgs / 100 per page": 1000 // 100,
-    }
-
-    ledger = [
-        {
-            "file": "src/llm-ingest.js",
-            "constant": "INGEST_MAX_ATTACHMENT_BYTES",
-            "value": ingest["INGEST_MAX_ATTACHMENT_BYTES"],
-            "unit": "bytes",
-            "formula": "10 * 1024 * 1024",
-            "expected": derived["10 MiB in bytes"],
-        },
-        {
-            "file": "src/llm-assistant.js",
-            "constant": "MAX_IMAGE_ATTACHMENT_BYTES",
-            "value": assistant["MAX_IMAGE_ATTACHMENT_BYTES"],
-            "unit": "bytes",
-            "formula": "10 * 1024 * 1024",
-            "expected": derived["10 MiB in bytes"],
-        },
-        {
-            "file": "src/llm-ingest.js",
-            "constant": "INGEST_MAX_TOTAL_BYTES",
-            "value": ingest["INGEST_MAX_TOTAL_BYTES"],
-            "unit": "bytes",
-            "formula": "64 * 1024 * 1024",
-            "expected": derived["64 MiB in bytes"],
-        },
-        {
-            "file": "src/llm-ingest.js",
-            "constant": "INGEST_MAX_MESSAGES",
-            "value": ingest["INGEST_MAX_MESSAGES"],
-            "unit": "messages",
-            "formula": "~1000 messages",
-            "expected": 1000,
-        },
-        {
-            "file": "src/llm-ingest.js",
-            "constant": "INGEST_PAGE_SIZE",
-            "value": ingest["INGEST_PAGE_SIZE"],
-            "unit": "messages",
-            "formula": "channel.messages.fetch({limit:100})",
-            "expected": 100,
-        },
-        {
-            "file": "src/llm-ingest.js",
-            "constant": "INGEST_TIME_BOUND_MS",
-            "value": ingest["INGEST_TIME_BOUND_MS"],
-            "unit": "ms",
-            "formula": "120 * 1000",
-            "expected": derived["120 seconds in ms"],
-        },
-        {
-            "file": "src/llm-ingest.js",
-            "constant": "INGEST_MAX_TEXT_BYTES",
-            "value": ingest["INGEST_MAX_TEXT_BYTES"],
-            "unit": "bytes",
-            "formula": "512 * 1024",
-            "expected": derived["512 KiB in bytes"],
-        },
-        {
-            "file": "src/llm-memory.js",
-            "constant": "GENERAL_MEMORY_MAX_TOKENS",
-            "value": mem["GENERAL_MEMORY_MAX_TOKENS"],
-            "unit": "tokens",
-            "formula": "~6k tokens",
-            "expected": 6000,
-        },
-        {
-            "file": "src/llm-memory.js",
-            "constant": "GENERAL_MEMORY_MAX_CHARS",
-            "value": mem["GENERAL_MEMORY_MAX_CHARS"],
-            "unit": "chars",
-            "formula": "6000 tokens * 4 chars/token",
-            "expected": derived["6k tokens @ 4 chars/token"],
-        },
-        {
-            "file": "src/llm-memory.js",
-            "constant": "GENERAL_RECENT_KEEP",
-            "value": mem["GENERAL_RECENT_KEEP"],
-            "unit": "events",
-            "formula": "newest window kept verbatim",
-            "expected": 40,
-        },
-        {
-            "file": "src/llm-memory.js",
-            "constant": "USER_RECENT_MAX",
-            "value": mem["USER_RECENT_MAX"],
-            "unit": "messages",
-            "formula": "bounded per-user recent window",
-            "expected": 24,
-        },
-        {
-            "file": "src/llm-assistant.js",
-            "constant": "MAX_CONCURRENT_REQUESTS",
-            "value": assistant["MAX_CONCURRENT_REQUESTS"],
-            "unit": "requests",
-            "formula": "<=4 concurrent requests",
-            "expected": 4,
-        },
-        {
-            "file": "src/llm-assistant.js",
-            "constant": "REQUEST_TIMEOUT_MS",
-            "value": assistant["REQUEST_TIMEOUT_MS"],
-            "unit": "ms",
-            "formula": "90 * 1000",
-            "expected": derived["90 seconds in ms"],
-        },
-        {
-            "file": "src/llm-assistant.js",
-            "constant": "MAX_TOOL_ROUNDS",
-            "value": assistant["MAX_TOOL_ROUNDS"],
-            "unit": "rounds",
-            "formula": "max ~4 tool iterations",
-            "expected": 4,
-        },
-        {
-            "file": "src/llm-assistant.js",
-            "constant": "MAX_TOOL_CALLS",
-            "value": assistant["MAX_TOOL_CALLS"],
-            "unit": "calls",
-            "formula": "max tool calls per message",
-            "expected": 6,
-        },
+            "bytes",
+            "10 * 1024 * 1024",
+            "1 MiB = 1024 * 1024 bytes; live multimodal attachment fetch cap",
+            0,
+            10 * MIB,
+        ),
+        (
+            "src/llm-ingest.js",
+            "INGEST_MAX_TOTAL_BYTES",
+            "bytes",
+            "64 * 1024 * 1024",
+            "1 MiB = 1024 * 1024 bytes; aggregate ingest byte budget",
+            0,
+            64 * MIB,
+        ),
+        (
+            "src/llm-ingest.js",
+            "INGEST_MAX_MESSAGES",
+            "messages",
+            "~1000 messages",
+            "spec bounds ingest history to ~1000 messages; literal spec value",
+            0,
+            1000,
+        ),
+        (
+            "src/llm-ingest.js",
+            "INGEST_PAGE_SIZE",
+            "messages",
+            "channel.messages.fetch({limit:100})",
+            "Discord history fetch page size is 100 messages",
+            0,
+            100,
+        ),
+        (
+            "src/llm-ingest.js",
+            "INGEST_TIME_BOUND_MS",
+            "ms",
+            "120 * 1000",
+            "1 s = 1000 ms; ingest deadline bounds fetch AND persistence",
+            0,
+            120 * 1000,
+        ),
+        (
+            "src/llm-ingest.js",
+            "INGEST_MAX_TEXT_BYTES",
+            "bytes",
+            "512 * 1024",
+            "1 KiB = 1024 bytes; per-text-file ingest cap",
+            0,
+            512 * KIB,
+        ),
+        (
+            "src/llm-memory.js",
+            "GENERAL_MEMORY_MAX_TOKENS",
+            "tokens",
+            "~6k tokens",
+            "spec targets a ~6k-token memory budget; literal spec value",
+            0,
+            6000,
+        ),
+        (
+            "src/llm-memory.js",
+            "GENERAL_MEMORY_MAX_CHARS",
+            "chars",
+            "6000 tokens * 4 chars/token",
+            "4 chars/token average; token budget times chars-per-token",
+            0,
+            6000 * 4,
+        ),
+        (
+            "src/llm-memory.js",
+            "GENERAL_RECENT_KEEP",
+            "events",
+            "newest window kept verbatim",
+            "spec keeps the newest window verbatim; literal spec value",
+            0,
+            40,
+        ),
+        (
+            "src/llm-memory.js",
+            "USER_RECENT_MAX",
+            "messages",
+            "bounded per-user recent window",
+            "spec bounds the per-user recent window; literal spec value",
+            0,
+            24,
+        ),
+        (
+            "src/llm-assistant.js",
+            "MAX_CONCURRENT_REQUESTS",
+            "requests",
+            "<=4 concurrent requests",
+            "spec limits concurrent LLM requests; literal spec value",
+            0,
+            4,
+        ),
+        (
+            "src/llm-assistant.js",
+            "REQUEST_TIMEOUT_MS",
+            "ms",
+            "90 * 1000",
+            "1 s = 1000 ms; 90-second interaction deadline",
+            0,
+            90 * 1000,
+        ),
+        (
+            "src/llm-assistant.js",
+            "MAX_TOOL_ROUNDS",
+            "rounds",
+            "max ~4 tool iterations",
+            "spec caps tool round-trips; literal spec value",
+            0,
+            4,
+        ),
+        (
+            "src/llm-assistant.js",
+            "MAX_TOOL_CALLS",
+            "calls",
+            "max tool calls per message",
+            "spec caps tool calls per message; literal spec value",
+            0,
+            6,
+        ),
     ]
+
+    # Build the ledger with full provenance.
+    ledger = []
+    for file, constant, unit, formula, assumptions, tolerance, expected in specs:
+        extracted = read_constant(file, constant)
+        value = extracted["value"]
+        ledger.append(
+            {
+                "source": f"{file}:{extracted['line']}",
+                "file": file,
+                "line": extracted["line"],
+                "constant": constant,
+                "original": extracted["raw"],
+                "value": value,
+                "unit": unit,
+                "formula": formula,
+                "assumptions": assumptions,
+                "tolerance": tolerance,
+                "expected": expected,
+            }
+        )
 
     failures = []
     for entry in ledger:
-        ok = entry["value"] == entry["expected"]
+        # Numeric check against the independently recomputed reference.
+        ok = abs(entry["value"] - entry["expected"]) <= entry["tolerance"]
         entry["verified"] = ok
         entry["computed_in_python"] = True
         if not ok:
             failures.append(
-                f"{entry['file']}:{entry['constant']} = {entry['value']} "
-                f"!= expected {entry['expected']}"
+                f"{entry['source']}:{entry['constant']} = {entry['value']} "
+                f"!= expected {entry['expected']} (tolerance {entry['tolerance']})"
             )
+        # Provenance completeness check — required before a pass is possible.
+        for field in REQUIRED_FIELDS:
+            present = field in entry
+            if field == "source":
+                present = present and bool(
+                    re.match(r"^[^:]+:[1-9][0-9]*$", str(entry[field]))
+                )
+            elif field in ("original", "assumptions", "formula", "unit"):
+                present = present and isinstance(entry[field], str) and entry[field].strip() != ""
+            elif field == "tolerance":
+                present = present and isinstance(entry[field], (int, float)) and entry[field] >= 0
+            else:
+                present = present and entry[field] is not None
+            if not present:
+                failures.append(
+                    f"{entry.get('source', entry['file'])}:{entry['constant']} "
+                    f"missing/empty required provenance field '{field}'"
+                )
 
     report = {
         "status": "pass" if not failures else "fail",
@@ -224,8 +251,9 @@ def main():
         "tool": "python",
         "entries_checked": len(ledger),
         "entries_verified": sum(1 for e in ledger if e["verified"]),
+        "required_provenance_fields": list(REQUIRED_FIELDS),
         "failures": failures,
-        "pages_for_1000_messages": derived["1000 msgs / 100 per page"],
+        "pages_for_1000_messages": 1000 // 100,
     }
 
     (ROOT / "calculation_ledger.json").write_text(
@@ -236,9 +264,7 @@ def main():
     )
 
     print(json.dumps(report, indent=2))
-    if failures:
-        return 1
-    return 0
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

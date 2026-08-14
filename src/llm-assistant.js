@@ -70,8 +70,8 @@ const ARG_FIELDS = Object.freeze({
   create_gif: ['text', 'url'],
   download_media: ['urls'],
   create_poll: ['question', 'options', 'duration_hours', 'allow_multiselect'],
-  music_search: ['query', 'provider'],
-  speechbubble: ['text', 'url'],
+  music_search: ['query'],
+  speechbubble: ['url'],
 });
 
 const MIME_BY_EXTENSION = {

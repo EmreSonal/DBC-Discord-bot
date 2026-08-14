@@ -17,7 +17,7 @@ export function registerSkillHandlers(registry, deps) {
     speechBubbles,
     downloads,
     enqueueFrom,
-    startSearch,
+    formatSearchResults,
     formatQueue,
     trackName,
     stoppedText,
@@ -105,18 +105,17 @@ export function registerSkillHandlers(registry, deps) {
     return { ok: true, message: 'Created the poll.' };
   });
 
-  registry.register('music_search', async (args, { message, signal }) => {
+  registry.register('music_search', async (args, { signal }) => {
     requireActiveAiAction(signal);
     const query = aiQuery(args.query);
     const source = aiProvider(args.provider);
-    await startSearch({
-      query,
-      source,
-      userId: message.author.id,
-      send: (payload) => message.reply(payload),
-      signal,
-    });
-    return { ok: true, message: 'Posted search results for you to choose from.' };
+    const results = await music.search(query, source, { signal });
+    requireActiveAiAction(signal);
+    return {
+      ok: true,
+      results,
+      message: formatSearchResults(results),
+    };
   });
 
   registry.register('queue', async (args, { message, signal }) => {
@@ -144,18 +143,6 @@ export function registerSkillHandlers(registry, deps) {
 
   registry.register('speechbubble', async (args, { message, signal }) => {
     requireAttachFiles(message);
-    const text = String(args.text || '').trim();
-    if (text) {
-      const source = await resolveCaptionSource(message);
-      const result = await captions.caption(source, text, { signal });
-      requireActiveAiAction(signal);
-      await message.reply({
-        content: 'Captioned.',
-        files: [{ attachment: result.buffer, name: result.name }],
-        allowedMentions: { parse: [], repliedUser: false },
-      });
-      return { ok: true, message: 'Posted the captioned speech-bubble GIF.' };
-    }
     const url = String(args.url || '').trim();
     const source = url
       ? speechBubbleSource(url)

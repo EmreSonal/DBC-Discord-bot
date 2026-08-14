@@ -113,7 +113,7 @@ export const SKILL_DEFINITIONS = Object.freeze([
   {
     name: 'music_search',
     description:
-      'Search YouTube or SoundCloud for music and post a list of results the current user can choose from.',
+      'Search YouTube or SoundCloud for music and return the top matching tracks (title, provider, duration) as text.',
     parameters: {
       type: 'object',
       properties: {
@@ -176,15 +176,10 @@ export const SKILL_DEFINITIONS = Object.freeze([
   {
     name: 'speechbubble',
     description:
-      'Turn an attached image/video (or a Discord media URL from the current message) into a speech-bubble GIF, optionally with a caption.',
+      'Turn an attached image/video (or a Discord media URL from the current message) into a speech-bubble GIF.',
     parameters: {
       type: 'object',
       properties: {
-        text: {
-          type: 'string',
-          description:
-            'Optional caption text. When set, a captioned result is produced.',
-        },
         url: {
           type: 'string',
           description:
