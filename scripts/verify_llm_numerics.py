@@ -221,7 +221,7 @@ def main():
         "status": "pass" if not failures else "fail",
         "passed": not failures,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "tool": "python3",
+        "tool": "python",
         "entries_checked": len(ledger),
         "entries_verified": sum(1 for e in ledger if e["verified"]),
         "failures": failures,

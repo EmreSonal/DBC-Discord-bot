@@ -132,6 +132,7 @@ const assistant = new LlmAssistant({
   memory,
   skills,
   resolveModel: resolveActiveModel,
+  summarize: summarizeMemory,
   onError: (error) => logUnexpected('LLM response failed', error),
 });
 
@@ -486,14 +487,14 @@ function buildSkills() {
 
 const modelModalityCache = new Map();
 
-async function resolveActiveModel(guildId) {
+async function resolveActiveModel(guildId, signal) {
   const slug = (await llmConfig.getModel(guildId)) || openrouter.model;
   if (modelModalityCache.has(slug)) {
     return { slug, isMultimodal: modelModalityCache.get(slug) };
   }
   let isMultimodal = slug === OPENROUTER_DEFAULT_MODEL;
   try {
-    const info = await openrouter.modelInfo(slug);
+    const info = await openrouter.modelInfo(slug, { signal });
     if (info) isMultimodal = info.isMultimodal;
   } catch {
     // Keep the slug-based default when the model registry is unreachable.

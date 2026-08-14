@@ -150,17 +150,24 @@ test('handle replies and assembles memory-backed context', async () => {
   assert.equal(result.content, 'hello there');
   assert.equal(captured.model, 'google/gemini-3.7-flash');
 
-  const systemText = captured.messages
-    .filter((entry) => entry.role === 'system')
-    .map((entry) => entry.content)
-    .join('\n');
-  assert.match(systemText, /channel discusses music/);
-  assert.match(systemText, /Alice likes jazz/);
-  assert.match(systemText, /prefers jazz/);
-  assert.match(systemText, /Recent channel context/);
+  // Only the static system prompt may be in the system role; untrusted memory
+  // is a clearly-delimited user-role payload (R6).
+  const systemMessages = captured.messages.filter((entry) => entry.role === 'system');
+  assert.equal(systemMessages.length, 1);
 
-  const userMessage = captured.messages.find((entry) => entry.role === 'user');
-  assert.match(userMessage.content, /hey what should I play\?/);
+  const contextMessage = captured.messages.find(
+    (entry) => entry.role === 'user' && /UNTRUSTED context/.test(entry.content),
+  );
+  assert.ok(contextMessage, 'memory context should be a delimited user-role payload');
+  assert.match(contextMessage.content, /channel discusses music/);
+  assert.match(contextMessage.content, /Alice likes jazz/);
+  assert.match(contextMessage.content, /prefers jazz/);
+  assert.match(contextMessage.content, /Recent channel context/);
+
+  const userMessage = captured.messages.find(
+    (entry) => entry.role === 'user' && /hey what should I play\?/.test(entry.content),
+  );
+  assert.ok(userMessage, 'the current message must be its own user-role entry');
 });
 
 test('tool execution rejects negated actions', async () => {

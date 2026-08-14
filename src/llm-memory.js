@@ -113,6 +113,23 @@ function truncate(value, maxChars) {
   return [...text].slice(0, maxChars).join('').trim();
 }
 
+// Truncates from the HEAD, keeping the tail (newest) content. Summaries are
+// accumulated oldest-first (mechanicalSummary appends newer overflow to the
+// end), so when a summary outgrows its budget the OLDEST text must be dropped
+// and the NEWEST retained — the opposite of `truncate` above.
+function truncateTail(value, maxChars) {
+  const text = String(value ?? '').trim();
+  if ([...text].length <= maxChars) return text;
+  return [...text].slice(-maxChars).join('').trim();
+}
+
+function totalEventChars(events) {
+  return (Array.isArray(events) ? events : []).reduce(
+    (sum, event) => sum + estimateEventChars(event),
+    0,
+  );
+}
+
 function validateId(value, name) {
   if (typeof value !== 'string' || !value) {
     throw new TypeError(`${name} must be a non-empty string.`);
@@ -196,25 +213,35 @@ export class LlmMemory {
     return { summary: '', recent: [] };
   }
 
-  async rememberUser(guildId, userId, event) {
+  async rememberUser(guildId, userId, event, { summarize } = {}) {
     const normalized = normalizeEvent(event);
     return this.#queue(guildId, async () => {
       const file = this.#userFile(guildId, userId);
       const data = await this.#readJson(file, this.#emptyUser());
       data.recent.push(normalized);
-      while (data.recent.length > USER_RECENT_MAX) data.recent.shift();
-      await this.#writeJson(file, data);
+      // Enforce BOTH the count and the character budget on the hot path.
+      // Overflow is folded into the summary (recency-weighted), so a user's
+      // recent window can never grow past ~8k chars / ~2k tokens.
+      if (
+        data.recent.length > USER_RECENT_MAX ||
+        totalEventChars(data.recent) > USER_RECENT_MAX_CHARS
+      ) {
+        const compressed = await this.#compressUser(data, summarize);
+        await this.#writeJson(file, compressed);
+      } else {
+        await this.#writeJson(file, data);
+      }
     });
   }
 
-  async rememberGeneral(guildId, event) {
+  async rememberGeneral(guildId, event, { summarize } = {}) {
     const normalized = normalizeEvent(event);
     return this.#queue(guildId, async () => {
       const file = this.#generalFile(guildId);
       const data = await this.#readJson(file, this.#emptyGeneral());
       data.recent.push(normalized);
       if (estimateTokens(serializeEvents(data.recent)) > GENERAL_MEMORY_MAX_TOKENS) {
-        const compressed = await this.#compressGeneral(data);
+        const compressed = await this.#compressGeneral(data, summarize);
         await this.#writeJson(file, compressed);
       } else {
         await this.#writeJson(file, data);
@@ -274,7 +301,7 @@ export class LlmMemory {
       summary = await summarizeBlock(summary, overflow, summarize);
     }
     return {
-      summary: truncate(summary, GENERAL_SUMMARY_MAX_CHARS),
+      summary: truncateTail(summary, GENERAL_SUMMARY_MAX_CHARS),
       recent: kept,
     };
   }
@@ -289,7 +316,7 @@ export class LlmMemory {
       summary = await summarizeBlock(summary, overflow, summarize);
     }
     return {
-      summary: truncate(summary, USER_SUMMARY_MAX_CHARS),
+      summary: truncateTail(summary, USER_SUMMARY_MAX_CHARS),
       facts: Array.isArray(data.facts) ? data.facts : [],
       recent: kept,
     };

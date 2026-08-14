@@ -17,10 +17,17 @@ export class IngestError extends Error {
 // Downloads and classifies one attachment. Text-like files are read (bounded)
 // as text; images and other binaries are recorded as metadata only (image
 // pixels are attached to live prompts when the active model is multimodal,
-// not persisted into durable memory).
+// not persisted into durable memory). `bytes` reports the actual byte count
+// that should be charged against the aggregate ingest budget (streamed bytes
+// for text, declared size for metadata-only entries).
 export async function downloadAttachment(
   attachment,
-  { maxBytes = INGEST_MAX_ATTACHMENT_BYTES, fetchImpl = globalThis.fetch, signal } = {},
+  {
+    maxBytes = INGEST_MAX_ATTACHMENT_BYTES,
+    textMaxBytes = INGEST_MAX_TEXT_BYTES,
+    fetchImpl = globalThis.fetch,
+    signal,
+  } = {},
 ) {
   const kind = classifyAttachmentType(attachment);
   const name = String(attachment?.name ?? 'attachment').slice(0, 255);
@@ -30,18 +37,23 @@ export async function downloadAttachment(
   const base = { kind, name, contentType, size };
 
   if (size != null && size > maxBytes) {
-    return { ...base, skipped: 'too-large' };
+    return { ...base, bytes: 0, skipped: 'too-large' };
   }
   if (kind !== 'text') {
-    // Images and binaries are metadata-only in durable memory.
-    return { ...base, skipped: kind === 'binary' ? 'binary' : 'image-metadata' };
+    // Images and binaries are metadata-only in durable memory; their declared
+    // size still counts toward the aggregate budget.
+    return {
+      ...base,
+      bytes: size ?? 0,
+      skipped: kind === 'binary' ? 'binary' : 'image-metadata',
+    };
   }
 
   const url = [attachment?.url, attachment?.proxyURL].find(
     (value) => typeof value === 'string' && value.startsWith('https://'),
   );
   if (!url || typeof fetchImpl !== 'function') {
-    return { ...base, skipped: 'no-url' };
+    return { ...base, bytes: 0, skipped: 'no-url' };
   }
   if (signal?.aborted) throw new IngestError('History ingestion was cancelled.');
 
@@ -52,35 +64,39 @@ export async function downloadAttachment(
   signal?.addEventListener?.('abort', cancel, { once: true });
 
   let text = '';
+  let bytes = 0;
   try {
     const response = await fetchImpl(url, { signal: controller.signal });
-    if (!response?.ok) return { ...base, skipped: 'http' };
+    if (!response?.ok) return { ...base, bytes: 0, skipped: 'http' };
     const declared = Number(response.headers?.get?.('content-length'));
-    if (Number.isFinite(declared) && declared > INGEST_MAX_TEXT_BYTES) {
-      return { ...base, skipped: 'too-large' };
+    if (Number.isFinite(declared) && declared > textMaxBytes) {
+      return { ...base, bytes: declared, skipped: 'too-large' };
     }
     if (response.body?.getReader) {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
-      let received = 0;
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        received += value.byteLength;
-        if (received > INGEST_MAX_TEXT_BYTES) {
+        bytes += value.byteLength;
+        if (bytes > textMaxBytes) {
           await reader.cancel().catch(() => {});
-          return { ...base, skipped: 'too-large' };
+          return { ...base, bytes, skipped: 'too-large' };
         }
         text += decoder.decode(value, { stream: true });
       }
       text += decoder.decode();
     } else {
       text = await response.text();
+      bytes = Buffer.byteLength(text, 'utf8');
+      if (bytes > textMaxBytes) {
+        return { ...base, bytes, skipped: 'too-large' };
+      }
     }
-    return { ...base, text: text.slice(0, 100_000), skipped: null };
+    return { ...base, bytes, text: text.slice(0, 100_000), skipped: null };
   } catch {
     if (signal?.aborted) throw new IngestError('History ingestion was cancelled.');
-    return { ...base, skipped: 'download' };
+    return { ...base, bytes, skipped: 'download' };
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener?.('abort', cancel);
@@ -93,9 +109,22 @@ function cleanName(value) {
     .slice(0, 80);
 }
 
+// Combines the caller's cancellation signal with the ingest deadline signal
+// into one AbortSignal that aborts when either source fires.
+function combineSignals(primary, deadline) {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  primary?.addEventListener?.('abort', onAbort, { once: true });
+  deadline?.addEventListener?.('abort', onAbort, { once: true });
+  if (primary?.aborted || deadline?.aborted) controller.abort();
+  return controller.signal;
+}
+
 // Paginates channel history (newest -> oldest), classifies attachments, and
-// returns per-user + general memory events. Bounded by message count, elapsed
-// time, and total downloaded bytes.
+// returns per-user + general memory events in one globally chronological
+// sequence. Bounded by message count, elapsed time, and total downloaded
+// bytes — each enforced as a REAL aggregate limit across pagination, not just
+// per page.
 export async function ingestChannelHistory(
   channel,
   {
@@ -117,81 +146,138 @@ export async function ingestChannelHistory(
   if (!guildId) throw new IngestError('Could not determine the server for this channel.');
 
   const started = Date.now();
-  const users = new Map();
+  const deadline = new AbortController();
+  const deadlineTimer = setTimeout(() => deadline.abort(), timeBoundMs);
+  deadlineTimer.unref?.();
+  const downloadSignal = combineSignals(signal, deadline.signal);
+
   const general = [];
   let count = 0;
   let totalBytes = 0;
   let truncated = false;
+  let budgetExhausted = false;
   let before;
 
-  while (count < maxMessages) {
-    if (signal?.aborted) throw new IngestError('History ingestion was cancelled.');
-    if (Date.now() - started > timeBoundMs) {
-      truncated = true;
-      break;
-    }
-    const options = { limit: INGEST_PAGE_SIZE };
-    if (before) options.before = before;
-    const page = await channel.messages.fetch(options);
-    if (!page?.size) break;
-    const messages = [...page.values()].sort(
-      (left, right) => left.createdTimestamp - right.createdTimestamp,
-    );
-    before = messages[0]?.id;
+  const timedOut = () => Date.now() - started > timeBoundMs;
 
-    for (const message of messages) {
-      if (count >= maxMessages || Date.now() - started > timeBoundMs) {
+  try {
+    while (count < maxMessages) {
+      if (signal?.aborted) throw new IngestError('History ingestion was cancelled.');
+      if (deadline.signal.aborted || timedOut()) {
         truncated = true;
         break;
       }
-      const attachments = [];
-      let textContent = String(message.content ?? '').slice(0, 4_000);
-      for (const attachment of message.attachments?.values?.() ?? []) {
-        const result = await downloadAttachment(attachment, {
-          maxBytes: maxAttachmentBytes,
-          fetchImpl,
-          signal,
-        });
-        const size = result.size ?? 0;
-        if (totalBytes + size > maxTotalBytes) {
+      const options = { limit: INGEST_PAGE_SIZE };
+      if (before) options.before = before;
+      const page = await channel.messages.fetch(options);
+      if (!page?.size) break;
+      const messages = [...page.values()].sort(
+        (left, right) => left.createdTimestamp - right.createdTimestamp,
+      );
+      before = messages[0]?.id;
+
+      for (const message of messages) {
+        if (count >= maxMessages || timedOut() || deadline.signal.aborted) {
           truncated = true;
-          continue;
+          break;
         }
-        totalBytes += size;
-        attachments.push({
-          name: result.name,
-          kind: result.kind,
-          size: result.size,
-          contentType: result.contentType,
-        });
-        if (result.text) {
-          textContent += `\n\n[File: ${result.name}]\n${result.text}`;
+        const attachments = [];
+        let textContent = String(message.content ?? '').slice(0, 4_000);
+        let exhausted = false;
+        for (const attachment of message.attachments?.values?.() ?? []) {
+          if (deadline.signal.aborted || timedOut()) {
+            truncated = true;
+            exhausted = true;
+            break;
+          }
+          const remaining = maxTotalBytes - totalBytes;
+          const declared = Number.isFinite(attachment?.size)
+            ? attachment.size
+            : null;
+          // Refuse BEFORE fetching when the trusted declared size already
+          // exceeds the remaining aggregate budget.
+          if (declared != null && declared > remaining) {
+            truncated = true;
+            exhausted = true;
+            break;
+          }
+          const result = await downloadAttachment(attachment, {
+            maxBytes: Math.min(maxAttachmentBytes, remaining),
+            textMaxBytes: Math.min(INGEST_MAX_TEXT_BYTES, remaining),
+            fetchImpl,
+            signal: downloadSignal,
+          });
+          if (result?.skipped) {
+            // A download was attempted and exceeded a bound — stop the whole
+            // ingest rather than silently continuing to later attachments.
+            if (result.skipped === 'too-large' || result.skipped === 'download') {
+              truncated = true;
+              exhausted = true;
+              break;
+            }
+            continue; // http / no-url: nothing recorded, keep going
+          }
+          const bytes = Number.isFinite(result?.bytes)
+            ? result.bytes
+            : result?.size ?? 0;
+          if (totalBytes + bytes > maxTotalBytes) {
+            truncated = true;
+            exhausted = true;
+            break;
+          }
+          totalBytes += bytes;
+          attachments.push({
+            name: result.name,
+            kind: result.kind,
+            size: result.size,
+            contentType: result.contentType,
+          });
+          if (result.text) {
+            textContent += `\n\n[File: ${result.name}]\n${result.text}`;
+          }
+        }
+
+        const event = {
+          role: message.author?.bot ? 'assistant' : 'user',
+          authorId: message.author?.id || '',
+          author: cleanName(
+            message.member?.displayName ||
+              message.author?.globalName ||
+              message.author?.username ||
+              message.author?.id,
+          ),
+          content: textContent.slice(0, 4_000),
+          ts: message.createdTimestamp,
+          attachments,
+        };
+        general.push(event);
+        count += 1;
+        onProgress(count);
+
+        if (exhausted) {
+          budgetExhausted = true;
+          break;
         }
       }
 
-      const event = {
-        role: message.author?.bot ? 'assistant' : 'user',
-        authorId: message.author?.id || '',
-        author: cleanName(
-          message.member?.displayName ||
-            message.author?.globalName ||
-            message.author?.username ||
-            message.author?.id,
-        ),
-        content: textContent.slice(0, 4_000),
-        ts: message.createdTimestamp,
-        attachments,
-      };
-      general.push(event);
-      if (!message.author?.bot && message.author?.id) {
-        if (!users.has(message.author.id)) users.set(message.author.id, []);
-        users.get(message.author.id).push(event);
-      }
-      count += 1;
-      onProgress(count);
+      if (budgetExhausted) break;
+      if (messages.length < INGEST_PAGE_SIZE) break;
     }
+  } finally {
+    clearTimeout(deadlineTimer);
+  }
 
-    if (messages.length < INGEST_PAGE_SIZE) break;
+  // Discord paginates newest-first, so the pages above were appended
+  // newest-first. Sort into one globally chronological sequence so the newest
+  // message ends up at the tail (recency-weighted memory keeps the tail).
+  general.sort((left, right) => left.ts - right.ts);
+
+  const users = new Map();
+  for (const event of general) {
+    if (event.role === 'user' && event.authorId) {
+      if (!users.has(event.authorId)) users.set(event.authorId, []);
+      users.get(event.authorId).push(event);
+    }
   }
 
   if (memory && typeof memory.ingest === 'function') {
