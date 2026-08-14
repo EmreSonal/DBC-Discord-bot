@@ -25,14 +25,13 @@ Tool discovery uses `yt-dlp.exe` on Windows and `yt-dlp` on Linux;
 uploaded without executable permission, startup repairs that permission before
 validating the tool.
 
-Put the bot token in `.env`. To enable AI chat, also add an NVIDIA hosted API
-key as `NVIDIA_API_KEY`; [Kimi K2.6 on NVIDIA Build](https://build.nvidia.com/moonshotai/kimi-k2.6?nim=hosted)
-is preferred. If NVIDIA cannot route Kimi for the account, the bot automatically
-uses [Mistral Small 4](https://build.nvidia.com/mistralai/mistral-small-4-119b-2603),
-which supports the same chat, coding, image, and tool-calling workflow. In the
-Discord Developer Portal, enable Message Content Intent. Invite the bot with
-View Channels, Send Messages, Send Polls, Attach Files, Read Message History,
-Connect, and Speak permissions.
+Put the bot token in `.env`. To enable LLM chat, also add an OpenRouter API key
+as `OPENROUTER_API_KEY`; the bot talks to the OpenRouter API
+(`https://openrouter.ai/api/v1`) using Node's built-in `fetch`. The default
+model is the multimodal `google/gemini-3.7-flash`; set `LLM_MODEL` or use
+`/llm-model` in-server to switch. In the Discord Developer Portal, enable
+Message Content Intent. Invite the bot with View Channels, Send Messages, Send
+Polls, Attach Files, Read Message History, Connect, and Speak permissions.
 
 [Invite death-by-bot](https://discord.com/oauth2/authorize?client_id=1528389493340635166&scope=bot%20applications.commands&permissions=562949956668416)
 
@@ -76,27 +75,30 @@ out of the top as real transparency, while animated inputs remain animated.
 The prefix and AI-channel commands require Administrator permission. `/help`
 and `!help` DM the full command list.
 
-## AI chat
+## LLM chat
 
-An administrator can select one AI channel per server with `/ai-channel`
+An administrator can select one LLM channel per server with `/ai-channel`
 (optionally choose a channel) or `!ai-channel [#channel]`. Use
 `/ai-channel enabled:false` or `!ai-channel off` to disable it. The selection
 persists in `.data/ai-channels.json`; `AI_CHANNEL_STORE_PATH` can override that
 location.
 
-In that channel, the AI assistant can answer questions, understand supported
-attached images, search the web, format code with Discord Markdown, and perform
-the shared slash/text bot commands from natural-language requests.
-Administrator checks still apply to prefix and AI-channel changes. It replies
-selectively, so ordinary conversation not directed at the bot may receive no
-response. Slash and prefix commands continue to work normally.
+In that channel, @-mention the bot to talk to it. It answers questions,
+understands attached images (with a multimodal model), searches the web with
+DuckDuckGo, and exposes server capabilities as natural-language tools: play
+music, create a GIF (via the ffmpeg gif/caption pipeline), download media
+(through the SSRF guard proxy), and create polls. Slash and prefix commands
+continue to work normally.
 
-Every eligible non-command message, replied-to text, supported Discord-hosted
-JPEG/PNG/WebP URL, and recent in-memory text history in that channel is sent to
-NVIDIA so the model can decide whether to reply. Web-search queries are sent to
-DuckDuckGo. Set `NVIDIA_MODEL` or `NVIDIA_API_URL` only for a different
-compatible hosted endpoint. `NVIDIA_FALLBACK_MODEL` controls the automatic
-404 fallback; `NVIDIA_API_URL` must use HTTPS.
+Memory is durable and recency-weighted under `.data/llm/<guildId>/`: per-user
+recent context plus a compressed summary, and a rolling channel summary.
+`/llm-ingest [#channel]` rebuilds memory from channel history (administrator
+only). `/llm-model list` and `/llm-model set <slug>` switch models at runtime
+(validated against OpenRouter's model registry; administrator only).
+
+Set `OPENROUTER_BASE_URL` (default `https://openrouter.ai/api/v1`) and
+`LLM_MODEL` (default `google/gemini-3.7-flash`) in `.env` only if you need
+different values.
 
 YouTube audio is downloaded lazily into a 10-file runtime cache. SoundCloud is
 streamed without a disk cache. Public tracks and playlists are supported; each

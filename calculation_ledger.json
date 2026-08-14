@@ -1,0 +1,152 @@
+[
+  {
+    "file": "src/llm-ingest.js",
+    "constant": "INGEST_MAX_ATTACHMENT_BYTES",
+    "value": 10485760,
+    "unit": "bytes",
+    "formula": "10 * 1024 * 1024",
+    "expected": 10485760,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-assistant.js",
+    "constant": "MAX_IMAGE_ATTACHMENT_BYTES",
+    "value": 10485760,
+    "unit": "bytes",
+    "formula": "10 * 1024 * 1024",
+    "expected": 10485760,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-ingest.js",
+    "constant": "INGEST_MAX_TOTAL_BYTES",
+    "value": 67108864,
+    "unit": "bytes",
+    "formula": "64 * 1024 * 1024",
+    "expected": 67108864,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-ingest.js",
+    "constant": "INGEST_MAX_MESSAGES",
+    "value": 1000,
+    "unit": "messages",
+    "formula": "~1000 messages",
+    "expected": 1000,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-ingest.js",
+    "constant": "INGEST_PAGE_SIZE",
+    "value": 100,
+    "unit": "messages",
+    "formula": "channel.messages.fetch({limit:100})",
+    "expected": 100,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-ingest.js",
+    "constant": "INGEST_TIME_BOUND_MS",
+    "value": 120000,
+    "unit": "ms",
+    "formula": "120 * 1000",
+    "expected": 120000,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-ingest.js",
+    "constant": "INGEST_MAX_TEXT_BYTES",
+    "value": 524288,
+    "unit": "bytes",
+    "formula": "512 * 1024",
+    "expected": 524288,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-memory.js",
+    "constant": "GENERAL_MEMORY_MAX_TOKENS",
+    "value": 6000,
+    "unit": "tokens",
+    "formula": "~6k tokens",
+    "expected": 6000,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-memory.js",
+    "constant": "GENERAL_MEMORY_MAX_CHARS",
+    "value": 24000,
+    "unit": "chars",
+    "formula": "6000 tokens * 4 chars/token",
+    "expected": 24000,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-memory.js",
+    "constant": "GENERAL_RECENT_KEEP",
+    "value": 40,
+    "unit": "events",
+    "formula": "newest window kept verbatim",
+    "expected": 40,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-memory.js",
+    "constant": "USER_RECENT_MAX",
+    "value": 24,
+    "unit": "messages",
+    "formula": "bounded per-user recent window",
+    "expected": 24,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-assistant.js",
+    "constant": "MAX_CONCURRENT_REQUESTS",
+    "value": 4,
+    "unit": "requests",
+    "formula": "<=4 concurrent requests",
+    "expected": 4,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-assistant.js",
+    "constant": "REQUEST_TIMEOUT_MS",
+    "value": 90000,
+    "unit": "ms",
+    "formula": "90 * 1000",
+    "expected": 90000,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-assistant.js",
+    "constant": "MAX_TOOL_ROUNDS",
+    "value": 4,
+    "unit": "rounds",
+    "formula": "max ~4 tool iterations",
+    "expected": 4,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-assistant.js",
+    "constant": "MAX_TOOL_CALLS",
+    "value": 6,
+    "unit": "calls",
+    "formula": "max tool calls per message",
+    "expected": 6,
+    "verified": true,
+    "computed_in_python": true
+  }
+]

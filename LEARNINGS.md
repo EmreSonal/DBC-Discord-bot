@@ -36,7 +36,7 @@
 - Bind action arguments to the clause that contains the action; whole-message word matching can synthesize a song query from unrelated clauses.
 - Do not treat every question mark or arbitrary user mention as addressing the bot. Force replies only for the bot or strong task language, and block tools when another user is the recipient.
 - Match provider negation with provider-specific phrases; a broad nearby-word regex both misses `not from SoundCloud` and misreads unrelated text such as `don't stop; use SoundCloud`.
-- NVIDIA may list a hosted model yet return 404 “function not found for account”; treat that as model unavailability and use a tested same-provider fallback rather than blaming the API key or request schema.
+- OpenRouter's `GET /models` is public (no key required); filter chat models by `architecture.modality.endsWith('->text')` and detect multimodality from `architecture.input_modalities.includes('image')`.
 - Report automated and provider verification separately from visible Discord end-to-end confirmation; passing mocks and API calls does not prove the live message path.
 - Before launching an updated branch, verify a clean fast-forward, dependency and test success, and no existing `src/index.js` process; redeploy global commands only when their metadata changed.
 - GIF transforms must preserve source timing and resolution: probe `avg_frame_rate` (not `r_frame_rate`, which is unreliable for VFR GIFs), drop hardcoded `fps=`/`scale=` filters, and use `palettegen=stats_mode=diff` + `paletteuse=dither=bayer` (not full-palette `sierra2_4a`) so re-encoding neither resamples VFR cadence nor inflates file size.
@@ -46,3 +46,6 @@
 - yt-dlp `--max-filesize` is metadata-only and does not bound chunked/HLS writes; enforce an in-flight byte budget (proxy byte count + disk-monitor backstop) and `stat()` before `readFile()`.
 - yt-dlp sends `Proxy-Authorization` on CONNECT only when the proxy URL has BOTH user and password; `--add-header` applies only to the HTTP absolute-URI path, not CONNECT.
 - Discord is region-blocked in Turkey: discord.com/gateway.discord.gg time out while cdn.discordapp.com is reachable; a VPN is required to deploy/launch.
+- Do not call one queued serialized-write method from inside another queued write on the same store: the inner promise chains after the outer one, which is still awaiting it (deadlock). Run the compression inline in the same queued callback instead.
+- OpenRouter tool-call round-trips are non-streaming (`stream:false`) so `message.tool_calls[i].function.arguments` arrives as one complete JSON string; append the assistant message plus a `role:"tool"` result and loop until `finish_reason` is `stop`.
+- Discord attachment URLs (`cdn.discordapp.com`) are safe to fetch directly with a byte bound; keep the SSRF guard proxy for user-supplied URLs (e.g. `download_media`).

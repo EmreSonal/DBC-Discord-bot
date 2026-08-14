@@ -22,18 +22,16 @@
 - Caption panel text is centered line-by-line, including multiline captions with uneven line lengths.
 - Caption rendering auto-discovers common bold fonts on Linux, honors `FONT_PATH`, and validates that the selected font file is readable during startup.
 - `/speechbubble` and its prefix/AI equivalents turn supported Discord-hosted static or animated media into GIFs with a smooth parabolic transparent cutout that begins at both top corners, never exceeds 25% of the image height, and preserves animation.
-- Administrators select one AI channel per guild with `/ai-channel` or its text form; it persists in `.data/ai-channels.json`.
-- AI chat prefers `moonshotai/kimi-k2.6` and automatically falls back to `mistralai/mistral-small-4-119b-2603` when NVIDIA returns model-unavailable; it remains disabled safely when `NVIDIA_API_KEY` is absent.
-- AI context is bounded and in memory only; supported multimodal inputs are up to four Discord-hosted JPEG/PNG/WebP images of at most 10 MiB each.
-- AI messages answered with `NO_REPLY` are not retained; direct questions, mentions, and replies retry once with an explicit direct-response instruction instead of remaining silent.
-- AI web queries use bounded DuckDuckGo HTML results, while natural-language tools cover every shared slash/prefix command and retain the same administrator checks.
-- AI tool arguments must come from the current author message; negated actions are rejected, side effects are limited to one per message, at most four AI requests run globally, and each request has a 90-second overall deadline.
-- AI action arguments are authorized within the same action clause; messages addressed or replied to another user cannot trigger tools unless the bot is also mentioned.
-- Strong natural task requests receive typing, one clean retry, and visible provider errors, while a model-selected `NO_REPLY` for ordinary human conversation remains silent.
-- Natural music provider choices honor explicit exclusions such as `not from`, `avoid`, and `don't use`; quoted titles and unrelated nearby negation do not alter the provider.
+- Administrators select one LLM channel per guild with `/ai-channel` or its text form; it persists in `.data/ai-channels.json`.
+- LLM chat uses OpenRouter (`OPENROUTER_API_KEY`, base `https://openrouter.ai/api/v1`); the default model is the multimodal `google/gemini-3.7-flash` and the alternate is the text-only `deepseek/deepseek-v4-flash-0731`. It stays safely disabled when the key is absent.
+- LLM interaction is @-mention only inside the configured channel; there is no selective `NO_REPLY` and no slash command for talking to the bot.
+- LLM memory is durable and recency-weighted under `.data/llm/<guildId>/`: per-user `users/<userId>.json` (recent window + summary + extracted facts) and channel-wide `general.json` (rolling summary). Newest events stay verbatim while the oldest are compressed into an LLM-generated summary over a ~6k-token / ~24k-char budget.
+- `/llm-ingest` rebuilds memory from channel history (bounded ~1000 messages, ≤10 MiB per attachment; images → metadata, text-like files → text, other binaries → metadata), and `/llm-model list|set <slug>` switches models (validated against `GET /models`). Both are administrator-only.
+- Skills are OpenRouter function-calling tools: `play_music`, `create_gif` (ffmpeg gif/caption pipeline), `web_search` (DuckDuckGo), plus `download_media` (SSRF-guarded) and `create_poll`.
+- LLM tool arguments must come from the current author message; negated actions are rejected, side effects are limited to one per message, at most four LLM requests run globally, and each request has a 90-second deadline.
 - `/poll` creates native Discord polls with 2–10 options, a 24-hour default duration, optional duration choices up to 32 days, and optional multi-select; both the member and bot require Send Polls.
 - The complete OAuth link must include `bot applications.commands` and permission value `562949956668416`; the current Developer Portal bare-link defaults omit the bot scope.
-- The current AI feature batch passes automated, provider, and media checks, but a visible Discord message round trip is not yet confirmed and the Developer Portal default-install changes remain unsaved.
+- The llm-beta LLM feature passes automated (mocked Discord + OpenRouter) tests; a visible Discord message round trip is not yet confirmed, and no live OpenRouter call was verified without an API key.
 - Standard tests run with `npm test`; real FFmpeg tests use `RUN_MEDIA_TESTS=1`, and network media tests use `RUN_LIVE_MEDIA_TESTS=1`.
 - Media download SSRF guard classifies IPs on bytes (`classifyAddress`/`parseIPv6`) and fails closed on every transition/local range: IPv4-mapped/compatible/translated, NAT64 (`64:ff9b::/48` supernet + local-use `64:ff9b:1::/48`), 6to4, Teredo, ULA, link-local, site-local `fec0::/10`, and multicast.
 - Release startup uses the checked-in Node version requirements, current npm dependencies, and a single `src/index.js` runtime; run `npm run deploy` first when slash-command metadata changes.
