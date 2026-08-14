@@ -22,9 +22,11 @@ import {
   resolveCaptionSource,
 } from './caption.js';
 import {
+  commands,
   formatCommandHelp,
   parsePrefixCommand,
 } from './command.js';
+import { syncApplicationCommands } from './command-deployment.js';
 import { paths, requireEnv } from './config.js';
 import { MusicError, MusicManager } from './music.js';
 import {
@@ -105,7 +107,15 @@ const assistant = new DiscordAssistant({
   onError: (error) => logUnexpected('AI response failed', error),
 });
 
-client.once(Events.ClientReady, (readyClient) => {
+client.once(Events.ClientReady, async (readyClient) => {
+  try {
+    await syncApplicationCommands(readyClient, commands);
+  } catch (error) {
+    console.error(
+      'Could not update application commands; continuing startup:',
+      error,
+    );
+  }
   console.log(`Ready as ${readyClient.user.tag}.`);
   refreshActivity();
 });

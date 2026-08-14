@@ -43,15 +43,16 @@ Default Install Settings → Guild Install** includes both `bot` and
 roles must also be granted **Send Polls** in the server or channel permissions.
 
 ```powershell
-npm.cmd run deploy
 npm.cmd start
 ```
 
-Deployment replaces the global command list and removes guild-scoped commands
-left behind by older projects that used the same Discord application.
+Every startup attempts to replace the global command list and remove
+guild-scoped commands left behind by older projects that used the same Discord
+application. A Discord registration failure is logged without stopping the bot;
+the previously registered commands remain available. `npm.cmd run deploy`
+remains available as a strict one-shot manual sync.
 
-After setup and command deployment, you can also double-click `run.bat` to
-start the bot.
+After setup, you can also double-click `run.bat` to start the bot.
 
 ## Commands
 

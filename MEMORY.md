@@ -1,7 +1,7 @@
 # Project memory
 
 - The bot is an ECMAScript-module Node.js project targeting Node 24.7 or newer.
-- `npm run deploy` clears obsolete guild-scoped application commands before replacing the bot's global command list.
+- Every bot startup attempts to clear obsolete guild-scoped application commands and replace the global command list; startup logs registration failures and continues, while `npm run deploy` remains strict.
 - `run.bat` starts the bot from the project root through the existing `npm start` script and pauses when startup fails.
 - Runtime dependencies are intentionally limited to `discord.js` and `@discordjs/voice`.
 - Command behavior should stay consistent between slash commands and the guild-configurable text prefix, except `/poll`, which is intentionally slash-only.
