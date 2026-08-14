@@ -1,0 +1,72 @@
+[
+  {
+    "file": "src/llm-ingest.js",
+    "constant": "INGEST_MAX_IMAGE_DESCRIPTIONS",
+    "value": 50,
+    "unit": "images/run",
+    "formula": "per-run cap on images sent to the model",
+    "expected": 50,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-memory.js",
+    "constant": "ATTACHMENT_DESCRIPTION_MAX_CHARS",
+    "value": 200,
+    "unit": "chars",
+    "formula": "hard cap on a persisted image description",
+    "expected": 200,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-assistant.js",
+    "constant": "MAX_IMAGE_ATTACHMENT_BYTES (reused M1 bound)",
+    "value": 10485760,
+    "unit": "bytes",
+    "formula": "10 * 1024 * 1024",
+    "expected": 10485760,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "src/llm-ingest.js",
+    "constant": "INGEST_MAX_ATTACHMENT_BYTES (image maxBytes default)",
+    "value": 10485760,
+    "unit": "bytes",
+    "formula": "10 * 1024 * 1024",
+    "expected": 10485760,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "tests/llm-ingest-images.test.js",
+    "constant": "M2 regression test count delta",
+    "value": 4,
+    "unit": "tests",
+    "formula": "187 (new) - 183 (baseline)",
+    "expected": 4,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "tests/llm-ingest-images.test.js",
+    "constant": "M2 passing test count delta",
+    "value": 4,
+    "unit": "tests",
+    "formula": "176 (new pass) - 172 (baseline pass)",
+    "expected": 4,
+    "verified": true,
+    "computed_in_python": true
+  },
+  {
+    "file": "verification_report.json",
+    "constant": "project numeric gate still passing (15/15)",
+    "value": 1,
+    "unit": "bool",
+    "formula": "status==pass and 15 checked == 15 verified",
+    "expected": 1,
+    "verified": true,
+    "computed_in_python": true
+  }
+]

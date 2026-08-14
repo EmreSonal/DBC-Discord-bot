@@ -1,4 +1,8 @@
-import { classifyAttachmentType } from './llm-memory.js';
+import { downloadImageDataUrl } from './llm-assistant.js';
+import {
+  ATTACHMENT_DESCRIPTION_MAX_CHARS,
+  classifyAttachmentType,
+} from './llm-memory.js';
 
 export const INGEST_PAGE_SIZE = 100;
 export const INGEST_MAX_MESSAGES = 1_000;
@@ -6,6 +10,9 @@ export const INGEST_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const INGEST_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
 export const INGEST_TIME_BOUND_MS = 120_000;
 export const INGEST_MAX_TEXT_BYTES = 512 * 1024;
+// Most-recent cap on images actually sent to the model for a description per
+// ingest run (M2). Bounds token/time spent reading pixels.
+export const INGEST_MAX_IMAGE_DESCRIPTIONS = 50;
 
 export class IngestError extends Error {
   constructor(message) {
@@ -109,6 +116,50 @@ function cleanName(value) {
     .slice(0, 80);
 }
 
+function truncateChars(value, maxChars) {
+  return [...String(value ?? '')].slice(0, maxChars).join('');
+}
+
+// Downloads and (when a `describeImage` hook is supplied) describes one image
+// attachment through the SSRF-guarded, stream-bounded downloader (M2). Returns
+// a durable-memory entry that always carries at least the metadata fields, plus
+// a short `description` when the model produced one. A failed download or a
+// provider error silently falls back to metadata-only — it never throws and
+// never blocks the ingest.
+async function describeImageAttachment(
+  attachment,
+  { maxBytes, fetchImpl, signal, lookupFn, describeImage },
+) {
+  const entry = {
+    name: String(attachment?.name ?? 'attachment').slice(0, 255),
+    kind: 'image',
+    size: Number.isFinite(attachment?.size) ? attachment.size : null,
+    contentType: String(attachment?.contentType ?? '').slice(0, 120),
+  };
+  if (typeof describeImage !== 'function') return entry;
+
+  const dataUrl = await downloadImageDataUrl(attachment, {
+    maxBytes,
+    fetchImpl,
+    signal,
+    lookupFn,
+  });
+  if (!dataUrl) return entry;
+
+  try {
+    const produced = await describeImage(dataUrl, { signal });
+    if (typeof produced === 'string' && produced.trim()) {
+      entry.description = truncateChars(
+        produced.trim(),
+        ATTACHMENT_DESCRIPTION_MAX_CHARS,
+      );
+    }
+  } catch {
+    // Provider error: retain metadata-only.
+  }
+  return entry;
+}
+
 // Combines the caller's cancellation signal with the ingest deadline signal
 // into one AbortSignal that aborts when either source fires.
 function combineSignals(primary, deadline) {
@@ -132,11 +183,15 @@ export async function ingestChannelHistory(
     maxMessages = INGEST_MAX_MESSAGES,
     maxTotalBytes = INGEST_MAX_TOTAL_BYTES,
     maxAttachmentBytes = INGEST_MAX_ATTACHMENT_BYTES,
+    maxImageDescriptions = INGEST_MAX_IMAGE_DESCRIPTIONS,
     timeBoundMs = INGEST_TIME_BOUND_MS,
     fetchImpl = globalThis.fetch,
     signal,
     summarize,
     onProgress = () => {},
+    resolveModel,
+    describeImage,
+    lookupFn,
   } = {},
 ) {
   if (typeof channel?.messages?.fetch !== 'function') {
@@ -150,6 +205,31 @@ export async function ingestChannelHistory(
   const deadlineTimer = setTimeout(() => deadline.abort(), timeBoundMs);
   deadlineTimer.unref?.();
   const downloadSignal = combineSignals(signal, deadline.signal);
+
+  // Image description (M2) is enabled only when the active model is
+  // multimodal AND a `describeImage` hook is supplied. The model is resolved
+  // lazily on the first image so a text-only or text-file ingest performs no
+  // model-registry round-trip.
+  let modelResolved = false;
+  let supportsImages = false;
+  let imageDescriptions = 0;
+  const canDescribeImages = async () => {
+    if (!modelResolved) {
+      modelResolved = true;
+      if (
+        typeof describeImage === 'function' &&
+        typeof resolveModel === 'function'
+      ) {
+        try {
+          const resolved = await resolveModel(guildId, downloadSignal);
+          supportsImages = Boolean(resolved?.isMultimodal);
+        } catch {
+          supportsImages = false;
+        }
+      }
+    }
+    return supportsImages;
+  };
 
   const general = [];
   let count = 0;
@@ -201,6 +281,30 @@ export async function ingestChannelHistory(
             exhausted = true;
             break;
           }
+
+          const kind = classifyAttachmentType(attachment);
+          if (kind === 'image') {
+            // Images are recorded as durable metadata. When the active model
+            // is multimodal (M2), a bounded subset is downloaded through the
+            // guarded path and described into a short memory note; otherwise
+            // the pixel read is skipped entirely.
+            const enabled =
+              imageDescriptions < maxImageDescriptions
+                ? await canDescribeImages()
+                : false;
+            const entry = await describeImageAttachment(attachment, {
+              maxBytes: Math.min(maxAttachmentBytes, remaining),
+              fetchImpl,
+              signal: downloadSignal,
+              lookupFn,
+              describeImage: enabled ? describeImage : undefined,
+            });
+            if (enabled) imageDescriptions += 1;
+            totalBytes += entry.size ?? 0;
+            attachments.push(entry);
+            continue;
+          }
+
           const result = await downloadAttachment(attachment, {
             maxBytes: Math.min(maxAttachmentBytes, remaining),
             textMaxBytes: Math.min(INGEST_MAX_TEXT_BYTES, remaining),
@@ -290,6 +394,7 @@ export async function ingestChannelHistory(
     users: users.size,
     general: general.length,
     truncated,
+    imageDescriptions,
     durationMs: Date.now() - started,
   };
 }

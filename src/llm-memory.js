@@ -18,6 +18,10 @@ export const USER_RECENT_MAX_CHARS = 8_000;
 export const USER_SUMMARY_MAX_CHARS = 4_000;
 export const USER_FACTS_MAX = 32;
 
+// Hard cap for a multimodal image description persisted as an attachment note
+// (M2). Kept short so image notes never inflate memory/summary budgets.
+export const ATTACHMENT_DESCRIPTION_MAX_CHARS = 200;
+
 export const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif']);
 export const TEXT_EXTENSIONS = new Set([
   'txt', 'md', 'markdown', 'json', 'csv', 'log', 'js', 'mjs', 'cjs', 'ts',
@@ -90,7 +94,12 @@ export function estimateEventChars(event) {
 
 export function eventToText(event) {
   const attachmentText = (event?.attachments || [])
-    .map((attachment) => `[Attachment: ${attachment.name}, ${attachment.kind}]`)
+    .map((attachment) => {
+      const description = attachment?.description
+        ? ` — ${attachment.description}`
+        : '';
+      return `[Attachment: ${attachment.name}, ${attachment.kind}${description}]`;
+    })
     .join(' ');
   const suffix = attachmentText ? ` ${attachmentText}` : '';
   return `${String(event?.author ?? 'unknown')}: ${String(event?.content ?? '')}${suffix}`;
@@ -411,6 +420,10 @@ function normalizeEvent(event) {
 
 function normalizeAttachment(attachment) {
   const source = attachment || {};
+  const description =
+    typeof source.description === 'string'
+      ? [...source.description].slice(0, ATTACHMENT_DESCRIPTION_MAX_CHARS).join('').trim()
+      : '';
   return {
     name: String(source.name ?? '').slice(0, 255),
     kind: ['image', 'text', 'binary'].includes(source.kind)
@@ -418,6 +431,7 @@ function normalizeAttachment(attachment) {
       : classifyAttachmentType(source),
     size: Number.isFinite(source.size) ? source.size : null,
     contentType: String(source.contentType ?? '').slice(0, 120),
+    ...(description ? { description } : {}),
   };
 }
 

@@ -522,6 +522,28 @@ async function summarizeMemory({ summary, events }) {
   return String(answer || '').trim();
 }
 
+const IMAGE_DESCRIPTION_PROMPT =
+  'Describe this image in one concise sentence suitable for a memory note.';
+
+// One-line image description for durable memory during /llm-ingest (M2). Uses
+// the active model slug when known and honours the ingest deadline via signal.
+async function describeImage(dataUrl, { signal, model } = {}) {
+  const answer = await openrouter.complete({
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: IMAGE_DESCRIPTION_PROMPT },
+          { type: 'image_url', image_url: { url: dataUrl, detail: 'auto' } },
+        ],
+      },
+    ],
+    signal,
+    ...(model ? { model } : {}),
+  });
+  return String(answer || '').trim();
+}
+
 async function handleLlmModel(interaction) {
   const subcommand = interaction.options.getSubcommand();
   if (subcommand === 'list') {
@@ -571,12 +593,17 @@ async function handleLlmIngest(interaction) {
     const stats = await ingestChannelHistory(channel, {
       memory,
       summarize: summarizeMemory,
+      resolveModel: resolveActiveModel,
+      describeImage,
     });
+    const imageNote = stats.imageDescriptions
+      ? ` Described ${stats.imageDescriptions} image${stats.imageDescriptions === 1 ? '' : 's'}.`
+      : '';
     const content = `Ingested ${stats.messages} message${
       stats.messages === 1 ? '' : 's'
     } from ${stats.users} user${stats.users === 1 ? '' : 's'}${
       stats.truncated ? ' (bounded by the ingestion limits)' : ''
-    } into memory.`;
+    } into memory.${imageNote}`;
     await interaction.editReply({ content, allowedMentions: { parse: [] } });
   } catch (error) {
     const content =
