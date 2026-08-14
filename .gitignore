@@ -3,6 +3,7 @@ node_modules/
 .data/
 coverage/
 *.log
+.kanban-work/
 
 .env
 .env.*

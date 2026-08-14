@@ -28,6 +28,10 @@ const ACTION_CUES = Object.freeze({
     /(?:\bcaption\s+(?:this|the|my|attached|gif|image|photo|picture)\b)|(?:\b(?:add|create|make|put)\b[\s\S]{0,30}\bcaption\b)/iu,
   speech_bubble_gif:
     /(?:\b(?:make|create|convert|turn)\b[\s\S]{0,45}\b(?:speech|text)\s*-?\s*bubble\b)|(?:\b(?:speech|text)\s*-?\s*bubble\b[\s\S]{0,30}\b(?:this|attached|gif|image|photo|picture)\b)/iu,
+  download_media:
+    /\b(?:download|save|grab|fetch)\b[\s\S]{0,60}(?:\b(?:video|gif|image|photo|picture|media|clip|tweet|post|link|url|mp4|webm)\b|https?:\/\/)/iu,
+  convert_to_gif:
+    /\b(?:convert|turn|make)\b[\s\S]{0,50}\bgif\b/iu,
   check_latency: /\b(?:ping|latency)\b/iu,
   send_help:
     /(?:^\s*(?:<@!?\d+>\s*)?(?:please\s+)?help\s*[.!]?\s*$)|(?:\b(?:show|send|list|dm)\b[\s\S]{0,30}\b(?:commands?|command list|help)\b)|(?:\b(?:bot commands?|help menu)\b)/iu,
@@ -53,6 +57,10 @@ const NEGATED_ACTIONS = Object.freeze({
     /\b(?:do not|don(?:'|\u2019)?t|never)\s+(?:please\s+)?(?:caption|(?:add|create|make|put)\b[\s\S]{0,20}\bcaption)\b/iu,
   speech_bubble_gif:
     /\b(?:do not|don(?:'|\u2019)?t|never)\b[\s\S]{0,30}\b(?:speech|text)\s*-?\s*bubble\b/iu,
+  download_media:
+    /\b(?:do not|don(?:'|\u2019)?t|never)\s+(?:please\s+)?(?:download|save|grab|fetch)\b/iu,
+  convert_to_gif:
+    /\b(?:do not|don(?:'|\u2019)?t|never)\b[\s\S]{0,30}\b(?:gif|convert)\b/iu,
   check_latency:
     /(?:\b(?:do not|don(?:'|\u2019)?t|never)\s+(?:please\s+)?ping\b)|(?:\b(?:do not|don(?:'|\u2019)?t|never)\s+(?:please\s+)?(?:check|show)\b[\s\S]{0,15}\blatency\b)/iu,
   send_help:
@@ -73,6 +81,8 @@ const ACTION_VERBS = Object.freeze({
   caption_gif: '(?:caption|add\\s+a\\s+caption)',
   speech_bubble_gif:
     '(?:(?:make|create|convert|turn)[^.!?;\\r\\n]{0,45}(?:speech|text)\\s*-?\\s*bubble)',
+  download_media: '(?:download|save|grab|fetch)',
+  convert_to_gif: '(?:convert|turn|make)',
   check_latency: '(?:ping|check\\s+latency)',
   send_help: '(?:help|send|show|list|dm)',
   change_prefix: '(?:change|set|switch|update)',
@@ -83,6 +93,7 @@ const ACTION_ARGUMENTS = Object.freeze({
   play_music: 'query',
   search_music: 'query',
   caption_gif: 'text',
+  download_media: 'urls',
   change_prefix: 'prefix',
   configure_ai_channel: 'channel_id',
 });
@@ -95,12 +106,14 @@ const SIDE_EFFECT_ACTIONS = new Set([
   'leave_voice',
   'caption_gif',
   'speech_bubble_gif',
+  'download_media',
+  'convert_to_gif',
   'send_help',
   'change_prefix',
   'configure_ai_channel',
 ]);
 const TASK_CUE =
-  /^\s*(?:(?:can|could|would|will)\s+you\b|(?:please\s+)?(?:caption|convert|create|disconnect|explain|find|help|leave|make|ping|play|queue|search|show|skip|stop|tell\s+me|turn|write)\b)/iu;
+  /^\s*(?:(?:can|could|would|will)\s+you\b|(?:please\s+)?(?:caption|convert|create|disconnect|download|explain|find|help|leave|make|ping|play|queue|save|search|show|skip|stop|tell\s+me|turn|write)\b)/iu;
 const QUESTION_CUE = /^\s*(?:who|what|when|where|why|how|which)\b/iu;
 const MAX_AI_IMAGE_BYTES = 10 * 1024 * 1024;
 
@@ -162,6 +175,28 @@ export const AI_TOOLS = Object.freeze([
   functionTool(
     'speech_bubble_gif',
     'Cut a transparent speech-bubble shape into the top of an image or animated GIF attached to or replied to by the current message. The result is a GIF.',
+  ),
+  functionTool(
+    'download_media',
+    'Download one or more media URLs and post each file to the current channel.',
+    {
+      urls: {
+        type: 'string',
+        description:
+          'Space/newline-separated media URLs copied from the current message (max 10).',
+      },
+    },
+    ['urls'],
+  ),
+  functionTool(
+    'convert_to_gif',
+    'Convert an attached image/video, or a URL from the current message, into a GIF posted to the current channel.',
+    {
+      url: {
+        type: 'string',
+        description: 'Optional URL to convert. Omit when the message has an attachment.',
+      },
+    },
   ),
   functionTool('check_latency', 'Show the Discord gateway latency.'),
   functionTool('send_help', 'DM the command list to the current user.'),
@@ -564,7 +599,7 @@ function actionRequestText(name, args, text) {
   if (!cue) return text;
   const rawClauses = String(text || '')
     .split(
-      /[\r\n]+|[;.!?]+(?=\s|$)|,\s*(?=(?:and\s+then|but|then)\b)|\b(?:and\s+then|then)\b|\s+and\s+(?=(?:caption|change|convert|create|describe|disconnect|explain|find|leave|make|play|queue|search|set|show|skip|stop|tell|turn|write)\b)/iu,
+      /[\r\n]+|[;.!?]+(?=\s|$)|,\s*(?=(?:and\s+then|but|then)\b)|\b(?:and\s+then|then)\b|\s+and\s+(?=(?:caption|change|convert|create|describe|disconnect|download|explain|fetch|find|grab|leave|make|play|queue|save|search|set|show|skip|stop|tell|turn|write)\b)/iu,
     )
     .map((clause) => clause.trim())
     .filter(Boolean);
