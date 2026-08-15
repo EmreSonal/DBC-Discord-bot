@@ -125,30 +125,57 @@ export class YouTubeCache {
     const destination = join(this.dir, `${id}.opus`);
 
     try {
-      await this.run(
-        this.ytDlpPath,
-        [
-          '--ignore-config',
-          '--no-playlist',
-          '--no-progress',
-          '--no-warnings',
-          '--js-runtimes',
-          'node',
-          '--extract-audio',
-          '--audio-format',
-          'opus',
-          '--audio-quality',
-          '0',
-          ...(this.ffmpegPath === 'ffmpeg'
-            ? []
-            : ['--ffmpeg-location', this.ffmpegPath]),
-          '--output',
-          template,
-          '--',
-          url,
-        ],
-        { timeoutMs: 10 * 60_000, maxBuffer: 2 * 1024 * 1024, signal },
-      );
+      const common = [
+        '--ignore-config',
+        '--no-playlist',
+        '--no-progress',
+        '--no-warnings',
+        '--js-runtimes',
+        'node',
+      ];
+      const output = [
+        '--extract-audio',
+        '--audio-format',
+        'opus',
+        '--audio-quality',
+        '0',
+        ...(this.ffmpegPath === 'ffmpeg'
+          ? []
+          : ['--ffmpeg-location', this.ffmpegPath]),
+        '--output',
+        template,
+        '--',
+        url,
+      ];
+      const processOptions = {
+        timeoutMs: 10 * 60_000,
+        maxBuffer: 2 * 1024 * 1024,
+        signal,
+      };
+
+      try {
+        await this.run(this.ytDlpPath, [...common, ...output], processOptions);
+      } catch (error) {
+        if (!isYouTubeForbidden(error) || signal?.aborted) throw error;
+
+        // YouTube can return a valid metadata response and then deny the
+        // selected GVS bestaudio URL partway through a full download. Retry
+        // once with the mweb muxed fallback, which avoids that failing URL
+        // class and is converted to Opus by the same bounded cache pipeline.
+        await this.cleanup(this.dir, basename(base));
+        await this.run(
+          this.ytDlpPath,
+          [
+            ...common,
+            '--extractor-args',
+            'youtube:player_client=mweb',
+            '--format',
+            '18/best',
+            ...output,
+          ],
+          processOptions,
+        );
+      }
 
       if ((await stat(staged)).size === 0) throw new Error('Downloaded audio is empty');
       await rm(destination, { force: true });
@@ -175,6 +202,13 @@ export class YouTubeCache {
     });
     return this.trimPromise;
   }
+}
+
+function isYouTubeForbidden(error) {
+  const text = [error?.message, error?.stderr, error?.cause?.message]
+    .filter(Boolean)
+    .join('\n');
+  return /(?:HTTP\s+Error\s+403|403\s+Forbidden|status(?:\s+code)?\s*[:=]?\s*403)/iu.test(text);
 }
 
 async function exists(path) {

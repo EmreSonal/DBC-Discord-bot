@@ -43,6 +43,108 @@ test('request posts to /chat/completions with Bearer auth and stream:false', asy
   assert.equal(body.stream, false);
   assert.equal(body.model, OPENROUTER_DEFAULT_MODEL);
   assert.equal(body.max_tokens, 4_096);
+  assert.deepEqual(body.reasoning, { effort: 'low', exclude: true });
+});
+
+test('request can pin one provider endpoint and disable expensive fallbacks', async () => {
+  let body;
+  const client = new OpenRouterClient({
+    apiKey: 'key',
+    providerOnly: 'google-vertex/global/flex',
+    allowFallbacks: false,
+    fetchImpl: async (_url, options) => {
+      body = JSON.parse(options.body);
+      return jsonResponse({
+        choices: [{ message: { role: 'assistant', content: 'hi' } }],
+      });
+    },
+  });
+
+  await client.request([{ role: 'user', content: 'hello' }], []);
+  assert.deepEqual(body.provider, {
+    only: ['google-vertex/global/flex'],
+    allow_fallbacks: false,
+  });
+});
+
+test('request orders a bounded provider fallback list', async () => {
+  let body;
+  const client = new OpenRouterClient({
+    apiKey: 'key',
+    providerOnly: 'google-vertex/global, google-ai-studio, google-vertex/global',
+    allowFallbacks: true,
+    fetchImpl: async (_url, options) => {
+      body = JSON.parse(options.body);
+      return jsonResponse({
+        choices: [{ message: { role: 'assistant', content: 'hi' } }],
+      });
+    },
+  });
+
+  await client.request([{ role: 'user', content: 'hello' }], []);
+  assert.deepEqual(body.provider, {
+    only: ['google-vertex/global', 'google-ai-studio'],
+    order: ['google-vertex/global', 'google-ai-studio'],
+    allow_fallbacks: true,
+  });
+});
+
+test('maps OpenRouter error envelopes instead of reporting invalid responses', async () => {
+  const cases = [
+    [{ error: { code: 402, metadata: { error_type: 'insufficient_credits' } } }, 'INSUFFICIENT_CREDITS'],
+    [{ choices: [{ finish_reason: 'error', error: { code: 502, metadata: { error_type: 'provider_unavailable' } } }] }, 'PROVIDER_UNAVAILABLE'],
+    [{ choices: [{ message: { role: 'assistant', content: null } }] }, 'EMPTY_RESPONSE'],
+  ];
+  for (const [payload, code] of cases) {
+    const client = new OpenRouterClient({
+      apiKey: 'key',
+      maxRetries: 0,
+      fetchImpl: async () => jsonResponse(payload),
+    });
+    await assert.rejects(
+      client.request([{ role: 'user', content: 'x' }], []),
+      (error) => error instanceof OpenRouterError && error.code === code,
+    );
+  }
+});
+
+test('maps Gemini prohibited-content envelopes distinctly', async () => {
+  const client = new OpenRouterClient({
+    apiKey: 'key',
+    maxRetries: 0,
+    fetchImpl: async () =>
+      jsonResponse({
+        error: { message: 'Gemini blocked the request: PROHIBITED_CONTENT', code: 400 },
+      }),
+  });
+  await assert.rejects(
+    client.request([{ role: 'user', content: 'hello' }], []),
+    (error) => error instanceof OpenRouterError && error.code === 'CONTENT_BLOCKED',
+  );
+});
+
+test('retries one transient provider-unavailable response', async () => {
+  let calls = 0;
+  const client = new OpenRouterClient({
+    apiKey: 'key',
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return jsonResponse({
+          error: {
+            code: 502,
+            metadata: { error_type: 'provider_unavailable' },
+          },
+        });
+      }
+      return jsonResponse({
+        choices: [{ message: { role: 'assistant', content: 'recovered' } }],
+      });
+    },
+  });
+  const message = await client.request([{ role: 'user', content: 'x' }], []);
+  assert.equal(message.content, 'recovered');
+  assert.equal(calls, 2);
 });
 
 test('complete loops over tool calls and returns final content', async () => {
@@ -100,6 +202,47 @@ test('complete loops over tool calls and returns final content', async () => {
   assert.equal(executed[0].arguments.query, 'node 24');
 });
 
+test('complete can finalize a successful side effect without a second provider call', async () => {
+  let requestCount = 0;
+  const client = new OpenRouterClient({
+    apiKey: 'key',
+    fetchImpl: async () => {
+      requestCount += 1;
+      assert.equal(requestCount, 1, 'a side-effect confirmation must not call the provider again');
+      return jsonResponse({
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [
+                {
+                  id: 'play_1',
+                  type: 'function',
+                  function: {
+                    name: 'play_music',
+                    arguments: '{"query":"test song"}',
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+    },
+  });
+
+  const result = await client.complete({
+    messages: [{ role: 'user', content: 'play test song' }],
+    tools: [{ type: 'function', function: { name: 'play_music' } }],
+    executeTool: async () => ({ ok: true, message: 'Queued **Test Song**.' }),
+    finalizeToolResults: (results) => results[0].result.message,
+  });
+
+  assert.equal(result, 'Queued **Test Song**.');
+  assert.equal(requestCount, 1);
+});
+
 test('complete rejects too many consecutive tool rounds', async () => {
   const client = new OpenRouterClient({
     apiKey: 'key',
@@ -139,6 +282,7 @@ test('complete rejects too many consecutive tool rounds', async () => {
 test('maps provider status codes to safe errors', async () => {
   const cases = [
     [401, 'AUTH'],
+    [402, 'INSUFFICIENT_CREDITS'],
     [429, 'RATE_LIMIT'],
     [404, 'MODEL_UNAVAILABLE'],
     [400, 'INVALID_INPUT'],

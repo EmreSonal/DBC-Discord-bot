@@ -118,6 +118,27 @@ test('ingestChannelHistory bounds the message count', async () => {
   assert.equal(stats.messages, INGEST_MAX_MESSAGES);
 });
 
+test('history ingestion associates alias references with every involved user', async () => {
+  const page = new Map([
+    ['m2', makeMessage({ id: 'm2', authorId: 'u1', name: 'Alice', content: 'amoe is wild' })],
+    ['m1', makeMessage({ id: 'm1', authorId: 'u2', name: 'Amoe', content: 'hello' })],
+  ]);
+  const channel = {
+    guild: { id: 'guild-related' },
+    messages: { fetch: async () => page },
+  };
+  let stored;
+  await ingestChannelHistory(channel, {
+    memory: {
+      ingest: async (_guildId, data) => { stored = data; },
+    },
+  });
+
+  assert.deepEqual(stored.general.find((event) => event.messageId === 'm2').relatedUserIds, ['u2']);
+  assert.equal(stored.users.get('u2').length, 2);
+  assert.ok(stored.identities.get('u2').aliases.includes('Amoe'));
+});
+
 function makeMessage({ id, authorId, name, content, attachments = [] }) {
   return {
     id,

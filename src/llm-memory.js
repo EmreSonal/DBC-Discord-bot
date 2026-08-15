@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -6,23 +6,39 @@ export const DEFAULT_MEMORY_ROOT =
   process.env.LLM_MEMORY_ROOT ||
   fileURLToPath(new URL('../.data/llm', import.meta.url));
 
-// Budgets (recency-weighted). ~6k tokens ~= 24k chars at ~4 chars/token.
-export const GENERAL_MEMORY_MAX_TOKENS = 6_000;
-export const GENERAL_MEMORY_MAX_CHARS = 24_000;
-export const GENERAL_RECENT_MAX_CHARS = 12_000;
-export const GENERAL_RECENT_KEEP = 40;
-export const GENERAL_SUMMARY_MAX_CHARS = 12_000;
+// Budgets for the hot prompt-ready working set. The append-only NDJSON archive
+// below is not truncated when these rolling windows are summarized.
+export const GENERAL_MEMORY_MAX_TOKENS = 16_000;
+export const GENERAL_MEMORY_MAX_CHARS = 64_000;
+export const GENERAL_RECENT_MAX_CHARS = 32_000;
+export const GENERAL_RECENT_KEEP = 100;
+export const GENERAL_SUMMARY_MAX_CHARS = 32_000;
 
-export const USER_RECENT_MAX = 24;
-export const USER_RECENT_MAX_CHARS = 8_000;
-export const USER_SUMMARY_MAX_CHARS = 4_000;
-export const USER_FACTS_MAX = 32;
+export const USER_RECENT_MAX = 100;
+export const USER_RECENT_MAX_CHARS = 32_000;
+export const USER_SUMMARY_MAX_CHARS = 16_000;
+export const USER_FACTS_MAX = 64;
+export const USER_ALIAS_MAX = 32;
+export const RELATED_USER_MAX = 6;
+
+// Raw multimodal attachments are kept only in a bounded, local pending batch.
+// Once the batch reaches roughly two MiB (or ages out), one multimodal request
+// describes the batch and the base64 payload is wiped from disk.
+export const ATTACHMENT_BATCH_THRESHOLD_BYTES = 2 * 1024 * 1024;
+export const ATTACHMENT_BATCH_MAX_BYTES = 16 * 1024 * 1024;
+export const ATTACHMENT_BATCH_MAX_ITEMS = 16;
+export const ATTACHMENT_BATCH_MAX_AGE_MS = 15 * 60_000;
+export const ATTACHMENT_BATCH_RETRY_MS = 5 * 60_000;
 
 // Hard cap for a multimodal image description persisted as an attachment note
 // (M2). Kept short so image notes never inflate memory/summary budgets.
 export const ATTACHMENT_DESCRIPTION_MAX_CHARS = 200;
 
 export const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif']);
+export const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'm4v']);
+export const AUDIO_EXTENSIONS = new Set([
+  'mp3', 'wav', 'wave', 'flac', 'ogg', 'oga', 'opus', 'aac', 'm4a', 'aiff', 'aif',
+]);
 export const TEXT_EXTENSIONS = new Set([
   'txt', 'md', 'markdown', 'json', 'csv', 'log', 'js', 'mjs', 'cjs', 'ts',
   'py', 'yaml', 'yml', 'toml', 'sh', 'bash', 'zsh', 'fish', 'ps1',
@@ -59,6 +75,20 @@ export function classifyAttachmentType(attachment = {}) {
     return 'text';
   }
 
+  return 'binary';
+}
+
+// OpenRouter's content-part modality for an attachment. Durable memory keeps
+// the older image/text/binary classification for compatibility, while this
+// finer classification drives direct and batched multimodal prompts.
+export function attachmentModality(attachment = {}) {
+  const contentType = String(attachment?.contentType || '').toLowerCase();
+  const ext = fileExtension(attachment?.name);
+  if (contentType.startsWith('image/') || IMAGE_EXTENSIONS.has(ext)) return 'image';
+  if (contentType.startsWith('video/') || VIDEO_EXTENSIONS.has(ext)) return 'video';
+  if (contentType.startsWith('audio/') || AUDIO_EXTENSIONS.has(ext)) return 'audio';
+  if (contentType === 'application/pdf' || ext === 'pdf') return 'file';
+  if (classifyAttachmentType(attachment) === 'text') return 'text';
   return 'binary';
 }
 
@@ -105,6 +135,106 @@ export function eventToText(event) {
   return `${String(event?.author ?? 'unknown')}: ${String(event?.content ?? '')}${suffix}`;
 }
 
+function normalizedAlias(value) {
+  return String(value || '')
+    .normalize('NFKC')
+    .trim()
+    .replace(/\s+/gu, ' ')
+    .toLocaleLowerCase('en-US');
+}
+
+function aliasInText(text, alias) {
+  const source = normalizedAlias(text);
+  const target = normalizedAlias(alias);
+  if (target.length < 2) return false;
+  const escaped = target.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  return new RegExp(
+    `(?:^|[^\\p{L}\\p{N}_])${escaped}(?=$|[^\\p{L}\\p{N}_])`,
+    'iu',
+  ).test(source);
+}
+
+function normalizeAliasEntries(aliases, ts = Date.now()) {
+  const merged = new Map();
+  for (const item of Array.isArray(aliases) ? aliases : []) {
+    const name = truncate(typeof item === 'string' ? item : item?.name, 80);
+    const key = normalizedAlias(name);
+    if (!key || key.length < 2) continue;
+    const existing = merged.get(key);
+    merged.set(key, {
+      name,
+      firstSeenAt: Number.isFinite(item?.firstSeenAt)
+        ? item.firstSeenAt
+        : existing?.firstSeenAt ?? ts,
+      lastSeenAt: Number.isFinite(item?.lastSeenAt)
+        ? item.lastSeenAt
+        : ts,
+      count: Number.isFinite(item?.count) ? item.count : existing?.count ?? 1,
+    });
+  }
+  return [...merged.values()]
+    .sort((left, right) => right.lastSeenAt - left.lastSeenAt)
+    .slice(0, USER_ALIAS_MAX);
+}
+
+function mergeIdentity(profile, userId, names, ts = Date.now()) {
+  const existing = profile && typeof profile === 'object' ? profile : {};
+  const byKey = new Map(
+    normalizeAliasEntries(existing.aliases, ts).map((entry) => [
+      normalizedAlias(entry.name),
+      entry,
+    ]),
+  );
+  for (const raw of Array.isArray(names) ? names : []) {
+    const name = truncate(raw, 80);
+    const key = normalizedAlias(name);
+    if (!key || key.length < 2) continue;
+    const prior = byKey.get(key);
+    byKey.set(key, {
+      name,
+      firstSeenAt: prior?.firstSeenAt ?? ts,
+      lastSeenAt: ts,
+      count: (prior?.count ?? 0) + 1,
+    });
+  }
+  return {
+    userId: String(userId),
+    aliases: [...byKey.values()]
+      .sort((left, right) => right.lastSeenAt - left.lastSeenAt)
+      .slice(0, USER_ALIAS_MAX),
+    lastSeenAt: Math.max(Number(existing.lastSeenAt) || 0, ts),
+  };
+}
+
+export function relatedUserIdsForText(
+  identities,
+  text,
+  { mentionedIds = [], excludeIds = [], maxUsers = RELATED_USER_MAX } = {},
+) {
+  const excluded = new Set(excludeIds.map(String));
+  const scores = new Map();
+  for (const id of mentionedIds.map(String)) {
+    if (!excluded.has(id)) scores.set(id, Number.MAX_SAFE_INTEGER);
+  }
+  const entries = identities instanceof Map
+    ? identities.entries()
+    : Object.entries(identities?.users || identities || {});
+  for (const [rawId, profile] of entries) {
+    const userId = String(rawId);
+    if (excluded.has(userId)) continue;
+    let score = 0;
+    for (const alias of profile?.aliases || []) {
+      const name = typeof alias === 'string' ? alias : alias?.name;
+      if (aliasInText(text, name)) score = Math.max(score, [...String(name)].length);
+    }
+    if (score) scores.set(userId, Math.max(scores.get(userId) || 0, score));
+  }
+  return [...scores.entries()]
+    .sort((left, right) => right[1] - left[1])
+    .slice(0, maxUsers)
+    .map(([userId]) => userId);
+}
+
 // Deterministic fallback summarization when no LLM summarizer is supplied.
 export function mechanicalSummary(existing, events) {
   const lines = events.map((event) => eventToText(event).slice(0, 300));
@@ -121,6 +251,8 @@ const FACT_PREFERENCE =
 const FACT_AVERSION = /^\s*i\s+(?:really\s+)?(dislike|hate)\s+(.+?)\s*$/iu;
 const FACT_FAVORITE =
   /^\s*my\s+(?:favorite|favourite)\s+(.+?)\s+is\s+(.+?)\s*$/iu;
+const FACT_NO_LONGER =
+  /^\s*i\s+(?:do not|don(?:'|\u2019)?t|no\s+longer)\s+(?:really\s+)?(?:prefer|like|love|enjoy)\s+(.+?)(?:\s+anymore)?\s*$/iu;
 
 function cleanFactSubject(value) {
   return String(value ?? '').trim().replace(/[.!?\s]+$/gu, '');
@@ -131,47 +263,63 @@ function cleanFactSubject(value) {
 // statements and returns normalized, deduplicated facts, so the "Known
 // preferences" block is populated even without a summarizer.
 export function mechanicalFacts(events) {
+  return mechanicalFactChanges(events)
+    .map((change) => change.fact)
+    .filter(Boolean)
+    .slice(0, USER_FACTS_MAX);
+}
+
+function factKey(fact) {
+  const text = String(fact ?? '').trim();
+  const favorite = /\s+\(favorite\s+(.+?)\)$/iu.exec(text);
+  if (favorite) return `favorite:${favorite[1].toLowerCase()}`;
+  const subject = /^(?:prefers|dislikes)\s+(.+)$/iu.exec(text)?.[1] || text;
+  return `subject:${subject.toLowerCase()}`;
+}
+
+function mechanicalFactChanges(events) {
+  const changes = new Map();
   const facts = [];
-  const seen = new Set();
   for (const event of events) {
     const text = String(event?.content ?? '').trim();
     if (!text) continue;
     const preference = FACT_PREFERENCE.exec(text);
     const aversion = FACT_AVERSION.exec(text);
     const favorite = FACT_FAVORITE.exec(text);
+    const noLonger = FACT_NO_LONGER.exec(text);
     let fact = null;
-    if (preference) {
+    let key = '';
+    if (noLonger) {
+      key = `subject:${cleanFactSubject(noLonger[1]).toLowerCase()}`;
+    } else if (preference) {
       fact = `prefers ${cleanFactSubject(preference[2])}`;
     } else if (aversion) {
       fact = `dislikes ${cleanFactSubject(aversion[2])}`;
     } else if (favorite) {
       fact = `prefers ${cleanFactSubject(favorite[2])} (favorite ${cleanFactSubject(favorite[1])})`;
     }
-    if (!fact) continue;
-    const key = fact.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      facts.push(fact);
-    }
+    if (!key && fact) key = factKey(fact);
+    if (!key) continue;
+    changes.delete(key);
+    changes.set(key, { key, fact });
   }
-  return facts.slice(0, USER_FACTS_MAX);
+  facts.push(...changes.values());
+  return facts.slice(-USER_FACTS_MAX);
 }
 
-// Merges freshly-extracted facts into the existing durable list, deduping
-// case-insensitively and keeping the newest additions within USER_FACTS_MAX.
-function mergeFacts(existing, extracted) {
-  const merged = Array.isArray(existing) ? existing.slice() : [];
-  const seen = new Set(merged.map((fact) => String(fact).toLowerCase()));
-  for (const fact of extracted) {
+// Applies freshly extracted fact changes to the durable list. A shared key
+// replaces stale favorites/opinions, and a null fact retracts the old value.
+function mergeFactChanges(existing, changes) {
+  const merged = new Map();
+  for (const fact of Array.isArray(existing) ? existing : []) {
     const text = truncate(String(fact ?? '').trim(), 500);
-    if (!text) continue;
-    const key = text.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      merged.push(text);
-    }
+    if (text) merged.set(factKey(text), text);
   }
-  return merged.slice(0, USER_FACTS_MAX);
+  for (const change of changes) {
+    merged.delete(change.key);
+    if (change.fact) merged.set(change.key, truncate(change.fact, 500));
+  }
+  return [...merged.values()].slice(-USER_FACTS_MAX);
 }
 
 function truncate(value, maxChars) {
@@ -207,6 +355,7 @@ function validateId(value, name) {
 export class LlmMemory {
   #root;
   #writes = new Map();
+  #archiveSeen = new Map();
 
   constructor({ rootDir = DEFAULT_MEMORY_ROOT } = {}) {
     this.#root = rootDir;
@@ -235,6 +384,27 @@ export class LlmMemory {
 
   #generalFile(guildId) {
     return join(this.#guildDir(guildId), 'general.json');
+  }
+
+  #attachmentFile(guildId) {
+    return join(this.#guildDir(guildId), 'pending-attachments.json');
+  }
+
+  #identityFile(guildId) {
+    return join(this.#guildDir(guildId), 'identities.json');
+  }
+
+  #channelArchiveFile(guildId) {
+    return join(this.#guildDir(guildId), 'archive', 'channel.ndjson');
+  }
+
+  #userArchiveFile(guildId, userId) {
+    return join(
+      this.#guildDir(guildId),
+      'archive',
+      'users',
+      `${validateId(userId, 'User')}.ndjson`,
+    );
   }
 
   #queue(guildId, write) {
@@ -272,35 +442,131 @@ export class LlmMemory {
     }
   }
 
-  #emptyUser() {
-    return { summary: '', facts: [], recent: [] };
+  #emptyUser(userId = '') {
+    return {
+      identity: { userId: String(userId), aliases: [], lastSeenAt: 0 },
+      summary: '',
+      facts: [],
+      recent: [],
+    };
   }
 
   #emptyGeneral() {
     return { summary: '', recent: [] };
   }
 
+  #emptyAttachments() {
+    return { bytes: 0, oldestTs: null, nextAttemptAt: 0, items: [] };
+  }
+
+  #emptyIdentities() {
+    return { users: {} };
+  }
+
+  async #archiveIds(file) {
+    if (this.#archiveSeen.has(file)) return this.#archiveSeen.get(file);
+    const ids = new Set();
+    try {
+      const lines = (await readFile(file, 'utf8')).split(/\r?\n/gu);
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const id = JSON.parse(line)?.messageId;
+          if (id) ids.add(String(id));
+        } catch {
+          // Preserve valid surrounding lines in an append-only archive.
+        }
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    this.#archiveSeen.set(file, ids);
+    return ids;
+  }
+
+  async #appendArchive(file, event) {
+    const messageId = String(event?.messageId || '');
+    const ids = await this.#archiveIds(file);
+    if (messageId && ids.has(messageId)) return false;
+    await mkdir(dirname(file), { recursive: true });
+    await appendFile(file, `${JSON.stringify(normalizeEvent(event))}\n`, 'utf8');
+    if (messageId) ids.add(messageId);
+    return true;
+  }
+
+  async archiveEvent(guildId, event) {
+    const normalized = normalizeEvent(event);
+    return this.#queue(guildId, async () => {
+      await this.#appendArchive(this.#channelArchiveFile(guildId), normalized);
+      const userIds = new Set([
+        normalized.authorId,
+        ...(normalized.relatedUserIds || []),
+      ]);
+      userIds.delete('');
+      for (const userId of userIds) {
+        await this.#appendArchive(
+          this.#userArchiveFile(guildId, userId),
+          normalized,
+        );
+      }
+    });
+  }
+
+  async rememberIdentity(guildId, userId, names, ts = Date.now()) {
+    validateId(userId, 'User');
+    return this.#queue(guildId, async () => {
+      const indexFile = this.#identityFile(guildId);
+      const index = await this.#readJson(indexFile, this.#emptyIdentities());
+      index.users ||= {};
+      const profile = mergeIdentity(index.users[userId], userId, names, ts);
+      index.users[userId] = profile;
+      await this.#writeJson(indexFile, index);
+
+      const userFile = this.#userFile(guildId, userId);
+      const user = await this.#readJson(userFile, this.#emptyUser(userId));
+      user.identity = profile;
+      await this.#writeJson(userFile, user);
+      return profile;
+    });
+  }
+
+  async resolveRelatedUsers(guildId, text, options = {}) {
+    const index = await this.#readJson(
+      this.#identityFile(guildId),
+      this.#emptyIdentities(),
+    );
+    const ids = relatedUserIdsForText(index, text, options);
+    return ids.map((userId) => ({
+      userId,
+      ...(index.users?.[userId] || { aliases: [] }),
+    }));
+  }
+
   async rememberUser(guildId, userId, event, { summarize } = {}) {
     const normalized = normalizeEvent(event);
     return this.#queue(guildId, async () => {
       const file = this.#userFile(guildId, userId);
-      const data = await this.#readJson(file, this.#emptyUser());
+      const data = await this.#readJson(file, this.#emptyUser(userId));
       data.recent.push(normalized);
       // Minimal live fact extraction: preference statements in the recent
       // window become durable facts so the "Known preferences" block is
       // populated without an LLM round-trip (residual #1).
-      data.facts = mergeFacts(
+      data.facts = mergeFactChanges(
         Array.isArray(data.facts) ? data.facts : [],
-        mechanicalFacts(data.recent),
+        mechanicalFactChanges([normalized]),
       );
       // Enforce BOTH the count and the character budget on the hot path.
       // Overflow is folded into the summary (recency-weighted), so a user's
-      // recent window can never grow past ~8k chars / ~2k tokens.
+      // recent window can never grow past its configured working-set budget.
       if (
         data.recent.length > USER_RECENT_MAX ||
         totalEventChars(data.recent) > USER_RECENT_MAX_CHARS
       ) {
-        const compressed = await this.#compressUser(data, summarize);
+        const compressed = await this.#compressUser(data, summarize, {
+          guildId,
+          userId,
+          scope: 'user',
+        });
         await this.#writeJson(file, compressed);
       } else {
         await this.#writeJson(file, data);
@@ -315,7 +581,10 @@ export class LlmMemory {
       const data = await this.#readJson(file, this.#emptyGeneral());
       data.recent.push(normalized);
       if (estimateTokens(serializeEvents(data.recent)) > GENERAL_MEMORY_MAX_TOKENS) {
-        const compressed = await this.#compressGeneral(data, summarize);
+        const compressed = await this.#compressGeneral(data, summarize, {
+          guildId,
+          scope: 'general',
+        });
         await this.#writeJson(file, compressed);
       } else {
         await this.#writeJson(file, data);
@@ -323,13 +592,135 @@ export class LlmMemory {
     });
   }
 
+  // Adds already-bounded attachment bytes to the local pending batch. The
+  // callback sees one multimodal batch only after the byte/item/age threshold;
+  // on success descriptions are merged into the original durable events and
+  // the raw base64 payload is wiped. Provider failures retain the bounded batch
+  // and use a cooldown so a busy channel cannot repeatedly spend credits.
+  async rememberAttachmentContents(guildId, items, { describe } = {}) {
+    return this.#queue(guildId, async () => {
+      const file = this.#attachmentFile(guildId);
+      const data = await this.#readJson(file, this.#emptyAttachments());
+      normalizePendingState(data);
+
+      let accepted = 0;
+      for (const item of Array.isArray(items) ? items : []) {
+        const normalized = normalizePendingAttachment(item);
+        if (!normalized) continue;
+        if (
+          data.items.length >= ATTACHMENT_BATCH_MAX_ITEMS ||
+          data.bytes + normalized.bytes > ATTACHMENT_BATCH_MAX_BYTES
+        ) {
+          continue;
+        }
+        data.items.push(normalized);
+        data.bytes += normalized.bytes;
+        data.oldestTs = Math.min(data.oldestTs ?? normalized.ts, normalized.ts);
+        accepted += 1;
+      }
+
+      const result = await this.#flushAttachmentsInline(guildId, data, describe);
+      await this.#writeJson(file, result.data);
+      return {
+        accepted,
+        pending: result.data.items.length,
+        bytes: result.data.bytes,
+        flushed: result.flushed,
+      };
+    });
+  }
+
+  async flushAttachmentContents(guildId, { describe, force = false } = {}) {
+    return this.#queue(guildId, async () => {
+      const file = this.#attachmentFile(guildId);
+      const data = await this.#readJson(file, this.#emptyAttachments());
+      normalizePendingState(data);
+      const result = await this.#flushAttachmentsInline(
+        guildId,
+        data,
+        describe,
+        force,
+      );
+      await this.#writeJson(file, result.data);
+      return {
+        pending: result.data.items.length,
+        bytes: result.data.bytes,
+        flushed: result.flushed,
+      };
+    });
+  }
+
+  async #flushAttachmentsInline(guildId, data, describe, force = false) {
+    if (!data.items.length || typeof describe !== 'function') {
+      return { data, flushed: false };
+    }
+    const now = Date.now();
+    const aged = Number.isFinite(data.oldestTs) &&
+      now - data.oldestTs >= ATTACHMENT_BATCH_MAX_AGE_MS;
+    const ready =
+      force ||
+      data.bytes >= ATTACHMENT_BATCH_THRESHOLD_BYTES ||
+      data.items.length >= ATTACHMENT_BATCH_MAX_ITEMS ||
+      aged;
+    if (!ready || (!force && data.nextAttemptAt > now)) {
+      return { data, flushed: false };
+    }
+
+    let descriptions;
+    try {
+      descriptions = await describe({
+        guildId,
+        items: data.items.map((item) => ({ ...item })),
+      });
+    } catch {
+      data.nextAttemptAt = now + ATTACHMENT_BATCH_RETRY_MS;
+      return { data, flushed: false };
+    }
+
+    await this.#applyAttachmentDescriptions(guildId, data.items, descriptions);
+    return { data: this.#emptyAttachments(), flushed: true };
+  }
+
+  async #applyAttachmentDescriptions(guildId, items, descriptions) {
+    const normalized = normalizeDescriptions(items, descriptions);
+    if (!normalized.length) return;
+
+    const generalFile = this.#generalFile(guildId);
+    const general = await this.#readJson(generalFile, this.#emptyGeneral());
+    for (const entry of normalized) mergeDescriptionIntoMemory(general, entry);
+    const compressedGeneral =
+      estimateTokens(serializeEvents(general.recent)) > GENERAL_MEMORY_MAX_TOKENS
+        ? await this.#compressGeneral(general)
+        : general;
+    await this.#writeJson(generalFile, compressedGeneral);
+
+    const byUser = new Map();
+    for (const entry of normalized) {
+      if (!entry.authorId) continue;
+      if (!byUser.has(entry.authorId)) byUser.set(entry.authorId, []);
+      byUser.get(entry.authorId).push(entry);
+    }
+    for (const [userId, entries] of byUser) {
+      const userFile = this.#userFile(guildId, userId);
+      const user = await this.#readJson(userFile, this.#emptyUser(userId));
+      for (const entry of entries) mergeDescriptionIntoMemory(user, entry);
+      const compressedUser =
+        user.recent.length > USER_RECENT_MAX ||
+        totalEventChars(user.recent) > USER_RECENT_MAX_CHARS
+          ? await this.#compressUser(user)
+          : user;
+      await this.#writeJson(userFile, compressedUser);
+    }
+  }
+
   async userContext(guildId, userId) {
     const data = await this.#readJson(
       this.#userFile(guildId, userId),
-      this.#emptyUser(),
+      this.#emptyUser(userId),
     );
     return {
       summary: String(data.summary || '').trim(),
+      identity: data.identity || this.#emptyUser(userId).identity,
       facts: Array.isArray(data.facts) ? data.facts.slice(0, USER_FACTS_MAX) : [],
       recent: Array.isArray(data.recent) ? data.recent.slice(-USER_RECENT_MAX) : [],
     };
@@ -353,26 +744,39 @@ export class LlmMemory {
     return this.#queue(guildId, async () => {
       const file = this.#generalFile(guildId);
       const data = await this.#readJson(file, this.#emptyGeneral());
-      await this.#writeJson(file, await this.#compressGeneral(data, summarize));
+      await this.#writeJson(
+        file,
+        await this.#compressGeneral(data, summarize, {
+          guildId,
+          scope: 'general',
+        }),
+      );
     });
   }
 
   async rollUser(guildId, userId, { summarize } = {}) {
     return this.#queue(guildId, async () => {
       const file = this.#userFile(guildId, userId);
-      const data = await this.#readJson(file, this.#emptyUser());
-      await this.#writeJson(file, await this.#compressUser(data, summarize));
+      const data = await this.#readJson(file, this.#emptyUser(userId));
+      await this.#writeJson(
+        file,
+        await this.#compressUser(data, summarize, {
+          guildId,
+          userId,
+          scope: 'user',
+        }),
+      );
     });
   }
 
-  async #compressGeneral(data, summarize) {
+  async #compressGeneral(data, summarize, context = {}) {
     const { kept, overflow } = selectRecencyWindow(data.recent, {
       maxItems: GENERAL_RECENT_KEEP,
       maxChars: GENERAL_RECENT_MAX_CHARS,
     });
     let summary = String(data.summary || '').trim();
     if (overflow.length) {
-      summary = await summarizeBlock(summary, overflow, summarize);
+      summary = await summarizeBlock(summary, overflow, summarize, context);
     }
     return {
       summary: truncateTail(summary, GENERAL_SUMMARY_MAX_CHARS),
@@ -380,16 +784,17 @@ export class LlmMemory {
     };
   }
 
-  async #compressUser(data, summarize) {
+  async #compressUser(data, summarize, context = {}) {
     const { kept, overflow } = selectRecencyWindow(data.recent, {
       maxItems: USER_RECENT_MAX,
       maxChars: USER_RECENT_MAX_CHARS,
     });
     let summary = String(data.summary || '').trim();
     if (overflow.length) {
-      summary = await summarizeBlock(summary, overflow, summarize);
+      summary = await summarizeBlock(summary, overflow, summarize, context);
     }
     return {
+      identity: data.identity,
       summary: truncateTail(summary, USER_SUMMARY_MAX_CHARS),
       facts: Array.isArray(data.facts) ? data.facts : [],
       recent: kept,
@@ -399,7 +804,7 @@ export class LlmMemory {
   async setFacts(guildId, userId, facts) {
     return this.#queue(guildId, async () => {
       const file = this.#userFile(guildId, userId);
-      const data = await this.#readJson(file, this.#emptyUser());
+      const data = await this.#readJson(file, this.#emptyUser(userId));
       data.facts = (Array.isArray(facts) ? facts : [])
         .map((fact) => truncate(String(fact ?? '').trim(), 500))
         .filter(Boolean)
@@ -418,8 +823,13 @@ export class LlmMemory {
   // Bulk memory (re)build from ingested channel history. Replaces the recent
   // windows (resetting summaries), preserves per-user extracted facts, then
   // rolls the oldest material into summaries (recency-weighted).
-  async ingest(guildId, { general = [], users = new Map(), summarize } = {}) {
+  async ingest(
+    guildId,
+    { general = [], users = new Map(), identities = new Map(), summarize } = {},
+  ) {
     validateId(guildId, 'Guild');
+    for (const event of general) await this.archiveEvent(guildId, event);
+    await this.#mergeIdentities(guildId, identities);
     await this.#replaceGeneral(guildId, general);
     for (const [userId, events] of users) {
       await this.#replaceUser(guildId, userId, events);
@@ -428,6 +838,31 @@ export class LlmMemory {
     for (const userId of users.keys()) {
       await this.rollUser(guildId, userId, { summarize });
     }
+  }
+
+  #mergeIdentities(guildId, identities) {
+    return this.#queue(guildId, async () => {
+      const file = this.#identityFile(guildId);
+      const index = await this.#readJson(file, this.#emptyIdentities());
+      index.users ||= {};
+      const entries = identities instanceof Map
+        ? identities.entries()
+        : Object.entries(identities || {});
+      for (const [userId, source] of entries) {
+        const names = Array.isArray(source)
+          ? source
+          : (source?.aliases || []).map((alias) => alias?.name || alias);
+        const ts = Number(source?.lastSeenAt) || Date.now();
+        index.users[userId] = mergeIdentity(index.users[userId], userId, names, ts);
+      }
+      await this.#writeJson(file, index);
+      for (const [userId, profile] of Object.entries(index.users)) {
+        const userFile = this.#userFile(guildId, userId);
+        const user = await this.#readJson(userFile, this.#emptyUser(userId));
+        user.identity = profile;
+        await this.#writeJson(userFile, user);
+      }
+    });
   }
 
   #replaceGeneral(guildId, events) {
@@ -441,8 +876,9 @@ export class LlmMemory {
   #replaceUser(guildId, userId, events) {
     return this.#queue(guildId, async () => {
       const file = this.#userFile(guildId, userId);
-      const existing = await this.#readJson(file, this.#emptyUser());
+      const existing = await this.#readJson(file, this.#emptyUser(userId));
       const data = {
+        identity: existing.identity,
         summary: '',
         facts: Array.isArray(existing.facts) ? existing.facts : [],
         recent: events.map(normalizeEvent),
@@ -452,12 +888,13 @@ export class LlmMemory {
   }
 }
 
-async function summarizeBlock(existing, events, summarize) {
+async function summarizeBlock(existing, events, summarize, context = {}) {
   if (typeof summarize === 'function') {
     try {
       const produced = await summarize({
         summary: String(existing || '').trim(),
         events,
+        ...context,
       });
       if (typeof produced === 'string' && produced.trim()) {
         return produced.trim();
@@ -472,6 +909,7 @@ async function summarizeBlock(existing, events, summarize) {
 function normalizeEvent(event) {
   const source = event || {};
   return {
+    messageId: String(source.messageId ?? source.id ?? '').slice(0, 80),
     role: source.role === 'assistant' ? 'assistant' : 'user',
     authorId: String(source.authorId ?? source.author ?? '').slice(0, 80),
     author: String(source.author ?? source.authorId ?? 'unknown').slice(0, 80),
@@ -480,6 +918,14 @@ function normalizeEvent(event) {
     attachments: Array.isArray(source.attachments)
       ? source.attachments.slice(0, 8).map(normalizeAttachment)
       : [],
+    aliases: [...new Set((Array.isArray(source.aliases) ? source.aliases : [])
+      .map((alias) => truncate(alias, 80))
+      .filter(Boolean))].slice(0, USER_ALIAS_MAX),
+    relatedUserIds: [...new Set(
+      (Array.isArray(source.relatedUserIds) ? source.relatedUserIds : [])
+        .map(String)
+        .filter(Boolean),
+    )].slice(0, RELATED_USER_MAX + 1),
   };
 }
 
@@ -490,6 +936,7 @@ function normalizeAttachment(attachment) {
       ? [...source.description].slice(0, ATTACHMENT_DESCRIPTION_MAX_CHARS).join('').trim()
       : '';
   return {
+    index: Number.isInteger(source.index) ? source.index : null,
     name: String(source.name ?? '').slice(0, 255),
     kind: ['image', 'text', 'binary'].includes(source.kind)
       ? source.kind
@@ -498,6 +945,102 @@ function normalizeAttachment(attachment) {
     contentType: String(source.contentType ?? '').slice(0, 120),
     ...(description ? { description } : {}),
   };
+}
+
+function normalizePendingState(data) {
+  data.items = Array.isArray(data.items)
+    ? data.items.map(normalizePendingAttachment).filter(Boolean)
+    : [];
+  data.bytes = data.items.reduce((sum, item) => sum + item.bytes, 0);
+  data.oldestTs = data.items.length
+    ? Math.min(...data.items.map((item) => item.ts))
+    : null;
+  data.nextAttemptAt = Number.isFinite(data.nextAttemptAt)
+    ? data.nextAttemptAt
+    : 0;
+}
+
+function normalizePendingAttachment(item) {
+  const source = item || {};
+  const base64 = typeof source.base64 === 'string' ? source.base64 : '';
+  if (!base64 || !/^[A-Za-z0-9+/]*={0,2}$/u.test(base64)) return null;
+  const bytes = Buffer.byteLength(base64, 'base64');
+  if (!bytes || bytes > ATTACHMENT_BATCH_MAX_BYTES) return null;
+  return {
+    messageId: String(source.messageId ?? '').slice(0, 80),
+    attachmentIndex: Number.isInteger(source.attachmentIndex)
+      ? source.attachmentIndex
+      : 0,
+    authorId: String(source.authorId ?? '').slice(0, 80),
+    author: String(source.author ?? source.authorId ?? 'unknown').slice(0, 80),
+    ts: Number.isFinite(source.ts) ? source.ts : Date.now(),
+    name: String(source.name ?? 'attachment').slice(0, 255),
+    modality: ['image', 'video', 'audio', 'file', 'text', 'binary'].includes(
+      source.modality,
+    )
+      ? source.modality
+      : 'binary',
+    contentType: String(source.contentType ?? '').slice(0, 120),
+    bytes,
+    base64,
+  };
+}
+
+function normalizeDescriptions(items, descriptions) {
+  const byKey = new Map();
+  const source = Array.isArray(descriptions) ? descriptions : [];
+  for (let index = 0; index < source.length; index += 1) {
+    const value = source[index];
+    const item = items[index];
+    const description = typeof value === 'string'
+      ? value
+      : value?.description;
+    if (!item || typeof description !== 'string' || !description.trim()) continue;
+    const messageId = String(value?.messageId ?? item.messageId);
+    const attachmentIndex = Number.isInteger(value?.attachmentIndex)
+      ? value.attachmentIndex
+      : item.attachmentIndex;
+    byKey.set(`${messageId}:${attachmentIndex}`, {
+      ...item,
+      messageId,
+      attachmentIndex,
+      description: truncate(description, ATTACHMENT_DESCRIPTION_MAX_CHARS),
+    });
+  }
+  return [...byKey.values()];
+}
+
+function mergeDescriptionIntoMemory(data, entry) {
+  const event = (Array.isArray(data.recent) ? data.recent : []).find(
+    (candidate) => candidate?.messageId && candidate.messageId === entry.messageId,
+  );
+  const attachment = event?.attachments?.find(
+    (candidate) =>
+      candidate?.index === entry.attachmentIndex ||
+      (candidate?.index == null && candidate?.name === entry.name),
+  );
+  if (attachment) {
+    attachment.description = entry.description;
+    return;
+  }
+
+  data.recent ||= [];
+  data.recent.push(normalizeEvent({
+    messageId: `${entry.messageId}:attachment:${entry.attachmentIndex}`,
+    role: 'user',
+    authorId: entry.authorId,
+    author: entry.author,
+    content: `Attachment memory: ${entry.name} — ${entry.description}`,
+    ts: entry.ts,
+    attachments: [{
+      index: entry.attachmentIndex,
+      name: entry.name,
+      kind: entry.modality === 'image' ? 'image' : 'binary',
+      size: entry.bytes,
+      contentType: entry.contentType,
+      description: entry.description,
+    }],
+  }));
 }
 
 function serializeEvents(events) {

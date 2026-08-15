@@ -2,10 +2,11 @@ import { downloadImageDataUrlWithBytes } from './llm-assistant.js';
 import {
   ATTACHMENT_DESCRIPTION_MAX_CHARS,
   classifyAttachmentType,
+  relatedUserIdsForText,
 } from './llm-memory.js';
 
 export const INGEST_PAGE_SIZE = 100;
-export const INGEST_MAX_MESSAGES = 1_000;
+export const INGEST_MAX_MESSAGES = 10_000;
 export const INGEST_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const INGEST_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
 export const INGEST_TIME_BOUND_MS = 120_000;
@@ -242,10 +243,11 @@ export async function ingestChannelHistory(
 
   const general = [];
   const users = new Map();
+  const identities = new Map();
+  const botUserIds = new Set();
   let count = 0;
   let totalBytes = 0;
   let truncated = false;
-  let budgetExhausted = false;
   let before;
 
   const timedOut = () => Date.now() - started > timeBoundMs;
@@ -315,12 +317,22 @@ export async function ingestChannelHistory(
         }
         const attachments = [];
         let textContent = String(message.content ?? '').slice(0, 4_000);
-        let exhausted = false;
         for (const attachment of message.attachments?.values?.() ?? []) {
           if (deadline.signal.aborted || timedOut()) {
             truncated = true;
-            exhausted = true;
             break;
+          }
+          const kind = classifyAttachmentType(attachment);
+          // Historical binary media is retained as metadata. It must not use
+          // the content-download budget or prevent older text from ingesting.
+          if (kind === 'binary') {
+            attachments.push({
+              name: String(attachment?.name ?? 'attachment').slice(0, 255),
+              kind,
+              size: Number.isFinite(attachment?.size) ? attachment.size : null,
+              contentType: String(attachment?.contentType ?? '').slice(0, 120),
+            });
+            continue;
           }
           const remaining = maxTotalBytes - totalBytes;
           const declared = Number.isFinite(attachment?.size)
@@ -330,11 +342,15 @@ export async function ingestChannelHistory(
           // exceeds the remaining aggregate budget.
           if (declared != null && declared > remaining) {
             truncated = true;
-            exhausted = true;
-            break;
+            attachments.push({
+              name: String(attachment?.name ?? 'attachment').slice(0, 255),
+              kind,
+              size: declared,
+              contentType: String(attachment?.contentType ?? '').slice(0, 120),
+            });
+            continue;
           }
 
-          const kind = classifyAttachmentType(attachment);
           if (kind === 'image') {
             // Images are recorded as durable metadata. When the active model
             // is multimodal (M2), a bounded subset is downloaded through the
@@ -371,18 +387,27 @@ export async function ingestChannelHistory(
             // ingest rather than silently continuing to later attachments.
             if (result.skipped === 'too-large' || result.skipped === 'download') {
               truncated = true;
-              exhausted = true;
-              break;
             }
-            continue; // http / no-url: nothing recorded, keep going
+            attachments.push({
+              name: result.name,
+              kind: result.kind,
+              size: result.size,
+              contentType: result.contentType,
+            });
+            continue;
           }
           const bytes = Number.isFinite(result?.bytes)
             ? result.bytes
             : result?.size ?? 0;
           if (totalBytes + bytes > maxTotalBytes) {
             truncated = true;
-            exhausted = true;
-            break;
+            attachments.push({
+              name: result.name,
+              kind: result.kind,
+              size: result.size,
+              contentType: result.contentType,
+            });
+            continue;
           }
           totalBytes += bytes;
           attachments.push({
@@ -397,6 +422,7 @@ export async function ingestChannelHistory(
         }
 
         const event = {
+          messageId: message.id || '',
           role: message.author?.bot ? 'assistant' : 'user',
           authorId: message.author?.id || '',
           author: cleanName(
@@ -405,21 +431,32 @@ export async function ingestChannelHistory(
               message.author?.username ||
               message.author?.id,
           ),
+          aliases: [...new Set([
+            message.member?.displayName,
+            message.author?.globalName,
+            message.author?.username,
+          ].map((value) => String(value || '').trim()).filter(Boolean))]
+            .map(cleanName),
           content: textContent.slice(0, 4_000),
           ts: message.createdTimestamp,
           attachments,
         };
+        if (event.authorId) {
+          const existing = identities.get(event.authorId) || {
+            aliases: [],
+            lastSeenAt: 0,
+          };
+          existing.aliases = [...new Set([...existing.aliases, ...event.aliases])];
+          existing.lastSeenAt = Math.max(existing.lastSeenAt, event.ts || 0);
+          identities.set(event.authorId, existing);
+          if (message.author?.bot) botUserIds.add(event.authorId);
+        }
         general.push(event);
         count += 1;
         onProgress(count);
 
-        if (exhausted) {
-          budgetExhausted = true;
-          break;
-        }
       }
 
-      if (budgetExhausted) break;
       if (messages.length < INGEST_PAGE_SIZE) break;
     }
 
@@ -429,9 +466,19 @@ export async function ingestChannelHistory(
     general.sort((left, right) => left.ts - right.ts);
 
     for (const event of general) {
-      if (event.role === 'user' && event.authorId) {
-        if (!users.has(event.authorId)) users.set(event.authorId, []);
-        users.get(event.authorId).push(event);
+      const mentionedIds = [...String(event.content || '').matchAll(/<@!?(\d+)>/gu)]
+        .map((match) => match[1]);
+      event.relatedUserIds = relatedUserIdsForText(identities, event.content, {
+        mentionedIds,
+        excludeIds: [event.authorId, ...botUserIds].filter(Boolean),
+      });
+      const involved = new Set([
+        ...(event.role === 'user' && event.authorId ? [event.authorId] : []),
+        ...event.relatedUserIds,
+      ]);
+      for (const userId of involved) {
+        if (!users.has(userId)) users.set(userId, []);
+        users.get(userId).push(event);
       }
     }
 
@@ -440,7 +487,7 @@ export async function ingestChannelHistory(
       // exceed `timeBoundMs` either (residual #2).
       try {
         await raceWithDeadline(() =>
-          memory.ingest(guildId, { general, users, summarize }),
+          memory.ingest(guildId, { general, users, identities, summarize }),
         );
       } catch (error) {
         if (signal?.aborted || deadline.signal.aborted || timedOut()) {

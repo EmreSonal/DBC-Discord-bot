@@ -29,7 +29,9 @@ Put the bot token in `.env`. To enable LLM chat, also add an OpenRouter API key
 as `OPENROUTER_API_KEY`; the bot talks to the OpenRouter API
 (`https://openrouter.ai/api/v1`) using Node's built-in `fetch`. The default
 model is the multimodal `google/gemini-3.7-flash`; set `LLM_MODEL` or use
-`/llm-model` in-server to switch. In the Discord Developer Portal, enable
+`/llm-model` in-server to switch. Requests default to low reasoning and a
+4,096-token completion cap; `LLM_REASONING_EFFORT=low|medium|high` and
+`LLM_MAX_TOKENS` can override them. In the Discord Developer Portal, enable
 Message Content Intent. Invite the bot with View Channels, Send Messages, Send
 Polls, Attach Files, Read Message History, Connect, and Speak permissions.
 
@@ -84,26 +86,46 @@ persists in `.data/ai-channels.json`; `AI_CHANNEL_STORE_PATH` can override that
 location.
 
 In that channel, @-mention the bot to talk to it. It answers questions,
-understands attached images (with a multimodal model), searches the web with
+understands attached images, video, audio, text files, and PDFs when the active
+model advertises those input modalities, searches the web with
 DuckDuckGo, and exposes server capabilities as natural-language tools: play
 music, create a GIF (via the ffmpeg gif/caption pipeline), download media
 (through the SSRF guard proxy), and create polls. Slash and prefix commands
 continue to work normally.
 
-Memory is durable and recency-weighted under `.data/llm/<guildId>/`: per-user
-recent context plus a compressed summary, and a rolling channel summary.
-`/llm-ingest [#channel]` rebuilds memory from channel history (administrator
-only). `/llm-model list` and `/llm-model set <slug>` switch models at runtime
+Memory is durable and recency-weighted under `.data/llm/<guildId>/`. Every new
+message in the configured channel is appended to a channel NDJSON archive, not
+only @-mentions, and copied into the archive/profile of every involved user.
+Profiles are keyed by stable Discord user ID and keep current and former display
+names/usernames. Untagged name references can therefore load and update multiple
+relevant profiles. Per-user and channel working windows periodically fold older
+text into summaries; the append-only archives are not truncated, and explicitly
+changed preferences replace stale facts. Attachment bytes are kept in a bounded
+local pending batch (2 MiB trigger, 16 MiB hard cap), described in one
+multimodal request after the size/age threshold, and then wiped. Direct images
+remain capped at 10 MiB; videos may download up to 64 MiB and are transcoded to
+a maximum 12 MiB MP4 with their audio preserved before being sent to the model.
+`/llm-ingest [#channel]` can rebuild up to 10,000 historical messages per run, still bounded
+by time and attachment-byte limits (administrator only). `/llm-model list` and
+`/llm-model set <slug>` switch models at runtime
 (validated against OpenRouter's model registry; administrator only).
 
 Set `OPENROUTER_BASE_URL` (default `https://openrouter.ai/api/v1`) and
 `LLM_MODEL` (default `google/gemini-3.7-flash`) in `.env` only if you need
-different values.
+different values. To force Gemini 3.7 Flash through Google's less-expensive
+interactive endpoint first, set
+`OPENROUTER_PROVIDER_ONLY=google-vertex/global,google-ai-studio` and
+`OPENROUTER_ALLOW_FALLBACKS=true`. Requests prefer regular Vertex and can use
+regular AI Studio only when Vertex is unavailable. The further-discounted
+`google-vertex/global/flex` tier has higher latency and lower availability, so
+it is not recommended for interactive Discord chat.
 
 YouTube audio is downloaded lazily into a 10-file runtime cache. SoundCloud is
 streamed without a disk cache. Public tracks and playlists are supported; each
 playlist request is limited to 25 entries. The setup script installs yt-dlp's
-nightly build because it carries current extractor fixes.
+nightly build because it carries current extractor fixes. If YouTube accepts
+metadata but returns HTTP 403 during the full `bestaudio` download, the cache
+automatically retries once through the `mweb` muxed-audio fallback.
 
 On Windows, the YouTube cache defaults to
 `%TEMP%\death-by-bot\youtube`—normally

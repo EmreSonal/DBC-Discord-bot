@@ -7,6 +7,7 @@ import {
   isMentioned,
   splitDiscordMessage,
 } from '../src/llm-assistant.js';
+import { OpenRouterError } from '../src/openrouter.js';
 import { SkillRegistry } from '../src/llm-skills.js';
 
 function mockMessage({
@@ -19,6 +20,7 @@ function mockMessage({
 } = {}) {
   const replies = [];
   return {
+    id: `message-${Date.now()}-${Math.random()}`,
     channel: {
       id: 'chan-1',
       sendTyping: async () => {},
@@ -117,6 +119,97 @@ test('buildUserContent embeds image data URI for multimodal models', async () =>
   assert.match(imagePart.image_url.url, /^data:image\/png;base64,/);
 });
 
+test('buildUserContent embeds video, audio, and PDF parts for a capable model', async () => {
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => String(bytes.length) },
+    body: {
+      getReader: () => {
+        let sent = false;
+        return {
+          read: async () => {
+            if (sent) return { done: true, value: undefined };
+            sent = true;
+            return { done: false, value: bytes };
+          },
+          cancel: async () => {},
+          releaseLock: () => {},
+        };
+      },
+    },
+  });
+  const message = mockMessage({
+    content: 'remember these',
+    attachments: [
+      { name: 'clip.mp4', contentType: 'video/mp4', size: 4, url: 'https://cdn.discordapp.com/clip.mp4' },
+      { name: 'voice.mp3', contentType: 'audio/mpeg', size: 4, url: 'https://cdn.discordapp.com/voice.mp3' },
+      { name: 'notes.pdf', contentType: 'application/pdf', size: 4, url: 'https://cdn.discordapp.com/notes.pdf' },
+    ],
+  });
+  const { content } = await buildUserContent(message, {
+    modalities: ['text', 'video', 'audio', 'file'],
+    fetchImpl,
+  });
+  assert.ok(Array.isArray(content));
+  assert.ok(content.some((part) => part.type === 'video_url'));
+  assert.ok(content.some((part) => part.type === 'input_audio'));
+  assert.ok(content.some((part) => part.type === 'file'));
+});
+
+test('buildUserContent transcodes oversized video and preserves it as video input', async () => {
+  const declaredSize = 31 * 1024 * 1024;
+  const raw = new Uint8Array(declaredSize);
+  const compact = Buffer.from([1, 2, 3, 4]);
+  let preparedBytes = 0;
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => String(raw.length) },
+    body: {
+      getReader: () => {
+        let sent = false;
+        return {
+          read: async () => {
+            if (sent) return { done: true, value: undefined };
+            sent = true;
+            return { done: false, value: raw };
+          },
+          cancel: async () => {},
+          releaseLock: () => {},
+        };
+      },
+    },
+  });
+  const message = mockMessage({
+    content: 'what was said?',
+    attachments: [{
+      name: 'clip.mp4',
+      contentType: 'video/mp4',
+      size: declaredSize,
+      url: 'https://cdn.discordapp.com/clip.mp4',
+    }],
+  });
+  const { content, hasDownloadedContent } = await buildUserContent(message, {
+    modalities: ['text', 'video', 'audio'],
+    fetchImpl,
+    prepareVideo: async (downloaded) => {
+      preparedBytes = downloaded.bytes;
+      return {
+        mime: 'video/mp4',
+        base64: compact.toString('base64'),
+        bytes: compact.length,
+      };
+    },
+  });
+
+  assert.equal(preparedBytes, declaredSize);
+  assert.equal(hasDownloadedContent, true);
+  assert.ok(Array.isArray(content));
+  assert.ok(content.some((part) => part.type === 'video_url'));
+});
+
 test('splitDiscordMessage splits long text and preserves fenced blocks', () => {
   const long = 'word '.repeat(1000);
   const chunks = splitDiscordMessage(long);
@@ -183,6 +276,113 @@ test('handle replies and assembles memory-backed context', async () => {
     (entry) => entry.role === 'user' && /hey what should I play\?/.test(entry.content),
   );
   assert.ok(userMessage, 'the current message must be its own user-role entry');
+});
+
+test('plain attachment questions send downloaded content directly without memory or tools', async () => {
+  const captured = {};
+  const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => String(bytes.length) },
+    body: {
+      getReader: () => {
+        let sent = false;
+        return {
+          read: async () => {
+            if (sent) return { done: true, value: undefined };
+            sent = true;
+            return { done: false, value: bytes };
+          },
+          cancel: async () => {},
+          releaseLock: () => {},
+        };
+      },
+    },
+  });
+  const memory = {
+    generalContext: async () => ({
+      summary: 'unrelated old memory',
+      recent: [{ author: 'Bob', content: 'unrelated history' }],
+    }),
+    userContext: async () => ({ summary: '', facts: [], recent: [] }),
+    rememberGeneral: async () => {},
+    rememberUser: async () => {},
+  };
+  const assistant = new LlmAssistant({
+    openrouter: {
+      model: 'google/gemini-3.7-flash',
+      complete: async ({ messages, tools }) => {
+        captured.messages = messages;
+        captured.tools = tools;
+        return 'I can see the image.';
+      },
+    },
+    memory,
+    skills: new SkillRegistry(),
+    fetchImpl,
+    resolveModel: async () => ({
+      slug: 'google/gemini-3.7-flash',
+      isMultimodal: true,
+      modalities: ['text', 'image'],
+    }),
+  });
+
+  const result = await assistant.handle(
+    mockMessage({
+      content: 'what do you think?',
+      attachments: [{
+        name: 'image.png',
+        contentType: 'image/png',
+        size: bytes.length,
+        url: 'https://cdn.discordapp.com/image.png',
+      }],
+    }),
+  );
+
+  assert.equal(result.content, 'I can see the image.');
+  assert.deepEqual(captured.tools, []);
+  assert.equal(captured.messages.length, 2);
+  assert.equal(captured.messages[0].role, 'system');
+  assert.ok(Array.isArray(captured.messages[1].content));
+  assert.ok(captured.messages[1].content.some((part) => part.type === 'image_url'));
+  assert.ok(!captured.messages.some((entry) =>
+    typeof entry.content === 'string' && /UNTRUSTED context/.test(entry.content)
+  ));
+});
+
+test('Gemini prohibited-content memory failure retries without untrusted history', async () => {
+  const calls = [];
+  const openrouter = {
+    model: 'google/gemini-3.7-flash',
+    complete: async ({ messages }) => {
+      calls.push(messages);
+      if (calls.length === 1) throw new OpenRouterError('CONTENT_BLOCKED');
+      return 'hello after safe retry';
+    },
+  };
+  const memory = {
+    generalContext: async () => ({
+      summary: '',
+      recent: [{ author: 'Bob', content: 'provider-blocked old message' }],
+    }),
+    userContext: async () => ({ summary: '', facts: [], recent: [] }),
+    rememberGeneral: async () => {},
+    rememberUser: async () => {},
+  };
+  const assistant = new LlmAssistant({
+    openrouter,
+    memory,
+    skills: new SkillRegistry(),
+    resolveModel: async () => ({ slug: 'google/gemini-3.7-flash', isMultimodal: true }),
+  });
+
+  const result = await assistant.handle(mockMessage({ content: 'harmless hello' }));
+  assert.equal(result.content, 'hello after safe retry');
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].some((entry) => /UNTRUSTED context/.test(entry.content)));
+  assert.ok(!calls[1].some((entry) => /UNTRUSTED context/.test(entry.content)));
+  assert.match(calls[1].at(-1).content, /harmless hello/);
 });
 
 test('tool execution rejects negated actions', async () => {
@@ -291,6 +491,61 @@ test('tool arguments must originate from the current message', async () => {
   );
   assert.equal(results[0].ok, false);
   assert.match(results[0].error, /current user message/);
+});
+
+test('explicit follow-ups may reuse exact terms from the same author only', async () => {
+  let result;
+  let executed = false;
+  const skills = new SkillRegistry();
+  skills.register('play_music', async () => {
+    executed = true;
+    return { ok: true };
+  });
+  const memory = {
+    generalContext: async () => ({ summary: '', recent: [] }),
+    userContext: async () => ({
+      summary: '',
+      facts: [],
+      recent: [{ role: 'user', authorId: 'user-1', content: 'play Little Girls by Oingo Boingo' }],
+    }),
+    rememberGeneral: async () => {},
+    rememberUser: async () => {},
+  };
+  const assistant = new LlmAssistant({
+    openrouter: {
+      model: 'm',
+      complete: async ({ executeTool }) => {
+        result = await executeTool({
+          name: 'play_music',
+          arguments: { query: 'Little Girls by Oingo Boingo', provider: 'soundcloud' },
+        });
+        return 'done';
+      },
+    },
+    memory,
+    skills,
+    resolveModel: async () => ({ slug: 'm', isMultimodal: false }),
+  });
+  await assistant.handle(mockMessage({ content: 'try it on soundcloud' }));
+  assert.equal(result.ok, true);
+  assert.equal(executed, true);
+});
+
+test('observe stores ordinary configured-channel messages without calling the LLM', async () => {
+  const general = [];
+  const users = [];
+  const assistant = new LlmAssistant({
+    openrouter: { model: 'm', complete: async () => assert.fail('must not call LLM') },
+    memory: {
+      rememberGeneral: async (_guild, event) => general.push(event),
+      rememberUser: async (_guild, _user, event) => users.push(event),
+    },
+    skills: new SkillRegistry(),
+  });
+  await assistant.observe(mockMessage({ content: 'ordinary channel message', mentionsBot: false }));
+  assert.equal(general.length, 1);
+  assert.equal(users.length, 1);
+  assert.equal(general[0].content, 'ordinary channel message');
 });
 
 function emptyMemory() {

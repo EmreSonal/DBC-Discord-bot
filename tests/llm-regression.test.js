@@ -82,7 +82,7 @@ async function toolBypass(name, content, args) {
 test('R1: rolling summary drops the OLDEST first and keeps the NEWEST', async () => {
   const memory = await freshMemory();
   const guildId = 'r1-summary';
-  const events = Array.from({ length: 60 }, (_, i) => ({
+  const events = Array.from({ length: 160 }, (_, i) => ({
     author: 'u',
     content: `message ${i}`,
     ts: i,
@@ -244,7 +244,9 @@ test('R4: message cap is a real aggregate limit across pages', async () => {
     messages: {
       fetch: async () => {
         calls += 1;
-        return calls <= 11 ? makePage((calls - 1) * 100, 100) : new Map();
+        return calls <= Math.ceil(INGEST_MAX_MESSAGES / 100) + 1
+          ? makePage((calls - 1) * 100, 100)
+          : new Map();
       },
     },
   };

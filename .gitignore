@@ -1,6 +1,8 @@
 node_modules/
 .tools/
 .data/
+# Durable Discord transcripts, per-user profiles, aliases, and media summaries.
+.data/llm/
 coverage/
 *.log
 .kanban-work/

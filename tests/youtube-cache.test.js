@@ -63,6 +63,36 @@ test('passes a configured FFmpeg binary to yt-dlp', async (t) => {
   );
 });
 
+test('retries a full-download YouTube 403 with the mweb muxed fallback', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'death-by-bot-cache-test-'));
+  const calls = [];
+  const cache = new YouTubeCache({
+    dir,
+    run: async (_command, args) => {
+      calls.push(args);
+      if (calls.length === 1) {
+        const error = new Error('download failed');
+        error.stderr = 'ERROR: unable to download video data: HTTP Error 403: Forbidden';
+        throw error;
+      }
+      await writeFile(
+        args[args.indexOf('--output') + 1].replace('%(ext)s', 'opus'),
+        'audio',
+      );
+      return { stdout: '', stderr: '' };
+    },
+  });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await (await cache.acquire(track('aaaaaaaaaaa'))).release();
+  assert.equal(calls.length, 2);
+  assert.equal(
+    calls[1][calls[1].indexOf('--extractor-args') + 1],
+    'youtube:player_client=mweb',
+  );
+  assert.equal(calls[1][calls[1].indexOf('--format') + 1], '18/best');
+});
+
 test('keeps the ten most recently used unique tracks', async (t) => {
   const { cache, dir } = await fixture();
   t.after(() => rm(dir, { recursive: true, force: true }));
