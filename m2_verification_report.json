@@ -1,0 +1,26 @@
+{
+  "status": "pass",
+  "passed": true,
+  "generated_at": "2026-08-14T14:05:28.567390+00:00",
+  "tool": "python",
+  "task": "t_118c0821",
+  "entries_checked": 7,
+  "entries_verified": 7,
+  "failures": [],
+  "observed_test_counts": {
+    "total": 195,
+    "pass": 184,
+    "fail": 0,
+    "skip": 11,
+    "exit_code": 0
+  },
+  "baseline_test_counts": {
+    "total": 183,
+    "pass": 172,
+    "skip": 11
+  },
+  "ingest_max_image_descriptions": 50,
+  "attachment_description_max_chars": 200,
+  "max_image_attachment_bytes": 10485760,
+  "ten_mib_in_bytes": 10485760
+}

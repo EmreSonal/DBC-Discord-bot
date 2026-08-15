@@ -1,0 +1,21 @@
+{
+  "status": "pass",
+  "passed": true,
+  "generated_at": "2026-08-14T14:59:41.856294+00:00",
+  "tool": "python",
+  "entries_checked": 15,
+  "entries_verified": 15,
+  "required_provenance_fields": [
+    "source",
+    "constant",
+    "original",
+    "value",
+    "unit",
+    "formula",
+    "assumptions",
+    "tolerance",
+    "expected"
+  ],
+  "failures": [],
+  "pages_for_1000_messages": 10
+}

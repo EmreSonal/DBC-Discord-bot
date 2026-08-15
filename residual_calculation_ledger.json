@@ -1,0 +1,32 @@
+[
+  {
+    "id": "R4",
+    "provenance": "tests/llm-residuals.test.js (R4) + src/llm-ingest.js",
+    "unit": "bytes",
+    "formula": "declared_size_sum vs actual streamed bytes within maxTotalBytes",
+    "original_declared_sum": 2,
+    "actual_streamed_bytes": 4,
+    "budget_bytes": 4,
+    "independently_computed_reported_bytes": 4,
+    "status": "pass"
+  },
+  {
+    "id": "R5",
+    "provenance": "src/llm-assistant.js ARG_FIELDS.create_poll",
+    "unit": "fields",
+    "formula": "2 + 2 (duration_hours, allow_multiselect)",
+    "old_field_count": 2,
+    "new_field_count": 4,
+    "independently_computed_result": 4,
+    "status": "pass"
+  },
+  {
+    "id": "R6",
+    "provenance": "tests/llm-residuals.test.js (R6) + src/llm-assistant.js",
+    "unit": "fetches",
+    "formula": "already-aborted signal => 0 fetches (was 1)",
+    "expected": 0,
+    "independently_computed_result": 0,
+    "status": "pass"
+  }
+]

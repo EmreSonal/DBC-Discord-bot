@@ -38,6 +38,10 @@ export class AiChannelStore {
     return this.#channels.get(validateGuildId(guildId)) || null;
   }
 
+  entries() {
+    return [...this.#channels.entries()];
+  }
+
   async set(guildId, channelId) {
     await this.load();
     const channel = validateChannelId(channelId);

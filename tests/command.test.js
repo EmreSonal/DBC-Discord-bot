@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { AI_TOOLS } from '../src/assistant.js';
 import {
   commandHelp,
   commands,
@@ -26,6 +25,8 @@ test('registers the expected guild commands', () => {
       'poll',
       'prefix',
       'ai-channel',
+      'llm-model',
+      'llm-ingest',
       'ping',
       'help',
     ],
@@ -42,6 +43,8 @@ test('commands expose required inputs and permissions', () => {
   const poll = data.find(({ name }) => name === 'poll');
   const prefix = data.find(({ name }) => name === 'prefix');
   const aiChannel = data.find(({ name }) => name === 'ai-channel');
+  const llmModel = data.find(({ name }) => name === 'llm-model');
+  const llmIngest = data.find(({ name }) => name === 'llm-ingest');
 
   assert.equal(play.options.find(({ name }) => name === 'query').required, true);
   assert.equal(play.options.find(({ name }) => name === 'source').required, false);
@@ -89,6 +92,18 @@ test('commands expose required inputs and permissions', () => {
     aiChannel.options.find(({ name }) => name === 'enabled').required,
     false,
   );
+  assert.notEqual(llmModel.default_member_permissions, undefined);
+  assert.deepEqual(
+    llmModel.options.map(({ name }) => name),
+    ['list', 'set'],
+  );
+  const setSubcommand = llmModel.options.find(({ name }) => name === 'set');
+  assert.equal(setSubcommand.options.find(({ name }) => name === 'slug').required, true);
+  assert.notEqual(llmIngest.default_member_permissions, undefined);
+  assert.equal(
+    llmIngest.options.find(({ name }) => name === 'channel').required,
+    false,
+  );
 });
 
 test('prefix metadata covers every non-slash-only command', () => {
@@ -100,32 +115,6 @@ test('prefix metadata covers every non-slash-only command', () => {
     commands
       .map((command) => command.name)
       .filter((name) => !slashOnlyNames.has(name)),
-  );
-});
-
-test('AI actions cover every shared slash and prefix command', () => {
-  const actionNames = AI_TOOLS
-    .map((tool) => tool.function.name)
-    .filter((name) => name !== 'web_search');
-  assert.deepEqual(actionNames, [
-    'play_music',
-    'search_music',
-    'show_queue',
-    'skip_track',
-    'stop_playback',
-    'leave_voice',
-    'caption_gif',
-    'speech_bubble_gif',
-    'download_media',
-    'convert_to_gif',
-    'check_latency',
-    'send_help',
-    'change_prefix',
-    'configure_ai_channel',
-  ]);
-  assert.equal(
-    actionNames.length,
-    commands.filter(({ name }) => name !== 'poll').length,
   );
 });
 
