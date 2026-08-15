@@ -20,3 +20,24 @@ export async function clearGuildScopedCommands(guilds, log = console.log) {
 
   return removedCount;
 }
+
+export async function syncApplicationCommands(
+  readyClient,
+  commandDefinitions,
+  log = console.log,
+) {
+  const removedCount = await clearGuildScopedCommands(
+    readyClient.guilds.cache.values(),
+    log,
+  );
+  if (removedCount > 0) {
+    log(`Removed ${removedCount} legacy guild command registration(s).`);
+  }
+
+  const payload = commandDefinitions.map((command) => command.toJSON());
+  log(`Registering ${payload.length} global commands...`);
+  await readyClient.application.commands.set(payload);
+  log(`Registered ${payload.length} global commands.`);
+
+  return { registeredCount: payload.length, removedCount };
+}
