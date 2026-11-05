@@ -63,6 +63,7 @@ is stored per server in `.data/prefixes.json`. Poll creation is slash-only.
 - `/play`, `!play <youtube|soundcloud> <query>`
 - `/search`, `!search <youtube|soundcloud> <query>`
 - `/queue`, `/skip`, `/stop`, `/leave` and their `!` forms
+- `/download`, or `!download <url>` for media links
 - `/caption`, or `!caption <text>` with a PNG, JPEG, WebP, GIF, or MP4 attachment/reply
 - `/speechbubble`, or `!speechbubble` with a PNG, JPEG, WebP, GIF, or MP4 attachment/reply
 - `/poll` with a question, 2–10 options, optional duration, and optional multi-select
@@ -77,6 +78,11 @@ Speech-bubble output is always a GIF: a wide bubble and downward tail are cut
 out of the top as real transparency, while animated inputs remain animated.
 The prefix and AI-channel commands require Administrator permission. `/help`
 and `!help` DM the full command list.
+
+For public X/Twitter posts, use the original post link. If X reports an age
+restriction or yt-dlp cannot find a video, the bot retries once using the post
+ID and [FxTwitter's direct-media endpoint](https://docs.fxembed.com/guide/url-modifiers/direct-media/).
+This works without account cookies when FxTwitter can serve the media.
 
 ## LLM chat
 

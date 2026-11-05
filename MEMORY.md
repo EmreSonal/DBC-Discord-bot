@@ -52,3 +52,4 @@
 - `/llm-ingest` can process up to 10,000 messages per run (still bounded by 120 seconds and 64 MiB), and historical binary attachments are retained as metadata instead of silently disappearing.
 - YouTube cache downloads retry a full-download HTTP 403 once using `youtube:player_client=mweb` with muxed format `18/best`, then convert the result to Opus through the existing cache pipeline.
 - discord.js interaction privacy now uses `MessageFlags.Ephemeral`; deprecated `ephemeral: true` response options are no longer sent.
+- The shared page downloader retries X/Twitter status links once through FxTwitter direct media when yt-dlp reports an age gate or missing video. Both attempts share the proxy, byte budget, cancellation signal, and deadline.

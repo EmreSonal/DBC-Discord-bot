@@ -82,3 +82,4 @@
 - Resolve pronoun follow-ups from the same author's bounded recent messages only, require an explicit follow-up phrase, and retain exact argument-provenance validation; never authorize tool arguments from general channel context or another user.
 - Batch raw multimodal attachments locally with byte/item/age thresholds, a hard cap, and retry cooldown; merge only bounded descriptions into durable memory and wipe raw base64 after a successful batch so provider outages cannot create an unbounded cache or spend loop.
 - The numerical ledger must carry exact source `file:line`, the original expression text, explicit assumptions, and an explicit tolerance per entry, and the verifier must reject a pass when any of those fields is absent — not just when the number differs.
+- Twitter's extractor can report “No video could be found in this tweet” for a public post with an animated GIF. Verify the downloaded media bytes before treating an extractor failure as a text-only post.

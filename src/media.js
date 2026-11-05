@@ -24,6 +24,8 @@ export const CAP_TOLERANCE_BYTES = 2 * 1024 * 1024;
 export const MONITOR_INTERVAL_MS = 250;
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+const TWITTER_MEDIA_ERROR =
+  /^ERROR: \[twitter\] \d+: (?:NSFW tweet requires authentication|NsfwLoggedOut|NsfwViewerHasNoStatedAge|No video could be found in this tweet)/imu;
 const DIRECT_MEDIA_EXT =
   /\.(gif|png|jpe?g|webp|mp4|webm|mov|m4v|mkv|mp3|m4a|wav|ogg|flac|opus)(?:$|[?#])/iu;
 
@@ -560,6 +562,14 @@ const aggregateSize = async (dir) => {
   return sizes.reduce((sum, size) => sum + size, 0);
 };
 
+function twitterMediaFallback(url, error) {
+  if (!TWITTER_MEDIA_ERROR.test(error.message)) return null;
+  const { hostname, pathname } = new URL(url);
+  if (!/^(?:(?:www|mobile|m)\.)?(?:x|twitter)\.com$/iu.test(hostname)) return null;
+  const post = pathname.match(/^\/(?:(?:\w+|i\/web)\/status|statuses)\/(\d+)\/?$/u);
+  return post ? `https://d.fxtwitter.com/i/status/${post[1]}` : null;
+}
+
 export async function downloadWithYtDlp(
   url,
   outputDir,
@@ -592,6 +602,7 @@ export async function downloadWithYtDlp(
   };
   const onExternalAbort = () => capController.abort();
   signal?.addEventListener?.('abort', onExternalAbort, { once: true });
+  if (signal?.aborted) onExternalAbort();
 
   // Start our own guard proxy when the caller did not supply one. The proxy is
   // closed as soon as yt-dlp exits (its network I/O is finished by then). It
@@ -622,17 +633,27 @@ export async function downloadWithYtDlp(
       : null;
   monitor?.unref?.();
 
-  try {
-    await runner(
+  const runDownload = (target, remainingMs) =>
+    runner(
       ytDlpPath,
-      buildYtDlpArgs(url, outputDir, {
+      buildYtDlpArgs(target, outputDir, {
         ffmpegLocation,
         maxBytes,
         proxyUrl: effectiveProxyUrl,
         proxyToken: token,
       }),
-      { timeoutMs, maxBuffer: 4 * 1024 * 1024, signal: capController.signal },
+      { timeoutMs: remainingMs, maxBuffer: 4 * 1024 * 1024, signal: capController.signal },
     );
+
+  const deadline = performance.now() + timeoutMs;
+  try {
+    await runDownload(url, timeoutMs).catch((error) => {
+      const remainingMs = Math.ceil(deadline - performance.now());
+      if (capController.signal.aborted || remainingMs <= 0) throw error;
+      const fallback = twitterMediaFallback(url, error);
+      if (!fallback) throw error;
+      return runDownload(fallback, remainingMs);
+    });
   } catch {
     if (capBreached) fail('size', 'That media is larger than the upload limit.');
     if (signal?.aborted) fail('cancelled', 'The download was cancelled.');

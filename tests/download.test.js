@@ -94,6 +94,53 @@ test('downloads a page URL via yt-dlp with highest-quality args', async (t) => {
   assert.equal(args.at(-1), 'https://www.youtube.com/watch?v=abc');
 });
 
+test('X posts with hidden media retry once through the same guarded downloader', async () => {
+  for (const reason of ['No video could be found in this tweet', 'NSFW tweet requires authentication']) {
+    const calls = [];
+    const service = new DownloadService({
+      lookupFn: publicLookup,
+      runner: async (_cmd, args, options) => {
+        calls.push({ args, options });
+        if (calls.length === 1) throw new Error(`ERROR: [twitter] 123: ${reason}`);
+        const template = args[args.indexOf('--output') + 1];
+        await writeFile(join(dirname(template), 'media.gif'), 'GIF89a');
+      },
+    });
+    const result = await service.download('https://fxtwitter.com/user/status/123?s=20');
+    assert.equal(result.name, 'download.gif');
+    assert.deepEqual(calls.map(({ args }) => args.at(-1)), [
+      'https://x.com/user/status/123?s=20',
+      'https://d.fxtwitter.com/i/status/123',
+    ]);
+    // The proxy (including its cumulative byte budget) and cancellation signal span both attempts.
+    assert.deepEqual(calls[1].args.slice(0, -1), calls[0].args.slice(0, -1));
+    assert.equal(calls[1].options.signal, calls[0].options.signal);
+    assert.ok(calls[1].options.timeoutMs <= calls[0].options.timeoutMs);
+  }
+});
+
+test('X fallback is limited to eligible posts and keeps extractor errors out of replies', async () => {
+  const missing = 'ERROR: [twitter] 123: No video could be found in this tweet';
+  for (const [url, error, attempts] of [
+    ['https://x.com.example.org/user/status/123', missing, 1],
+    ['https://x.com/user', missing, 1],
+    ['https://x.com/user/status/123', 'ERROR: [twitter] 123: Protected tweet', 1],
+    ['https://mobile.twitter.com/i/web/status/123', missing, 2],
+  ]) {
+    let calls = 0;
+    const service = new DownloadService({
+      lookupFn: publicLookup,
+      runner: async () => {
+        calls += 1;
+        throw new Error(error);
+      },
+    });
+    const { results } = await service.downloadMany([url]);
+    assert.equal(calls, attempts, url);
+    assert.equal(results[0].error, 'Could not download that media.');
+  }
+});
+
 test('downscales an over-limit video with ffmpeg under the working cap (F4)', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'download-shrink-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
