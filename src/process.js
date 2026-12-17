@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
-import { constants } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
 import { access, chmod } from 'node:fs/promises';
+import { paths } from './config.js';
 
 const isFilePath = (command) => command.includes('/') || command.includes('\\');
 
@@ -55,8 +56,47 @@ export async function validateCaptionFont(fontPath, { accessFile = access } = {}
   }
 }
 
+// YouTube refuses anonymous requests from many datacenter IPs (PebbleHost
+// included) with "Sign in to confirm you're not a bot". Every yt-dlp call gets
+// the PO-token plugin once it is installed, and a logged-in cookies.txt when
+// YTDLP_COOKIES is set.
+export function withYtDlpOptions(
+  command,
+  args,
+  {
+    ytDlpPath = paths.ytDlp,
+    cookies = process.env.YTDLP_COOKIES?.trim(),
+    potReady = existsSync(paths.potPlugins),
+  } = {},
+) {
+  if (command !== ytDlpPath) return args;
+  return [
+    ...(potReady
+      ? [
+          '--plugin-dirs',
+          paths.potPlugins,
+          '--extractor-args',
+          `youtubepot-bgutilscript:server_home=${paths.potServer}`,
+        ]
+      : []),
+    ...(cookies ? ['--cookies', cookies] : []),
+    ...args,
+  ];
+}
+
+// YouTube changes break old yt-dlp builds within weeks; keep the bundled
+// binary on nightly. A PATH install belongs to its package manager.
+export async function updateYtDlp(ytDlpPath, { run = runProcess, log = console.warn } = {}) {
+  if (!isFilePath(ytDlpPath)) return;
+  try {
+    await run(ytDlpPath, ['--update-to', 'nightly'], { timeoutMs: 120_000 });
+  } catch (error) {
+    log(`yt-dlp self-update failed; continuing with the installed build: ${error.message.split('\n', 1)[0]}`);
+  }
+}
+
 export function spawnProcess(command, args = [], options = {}) {
-  return spawn(command, args, {
+  return spawn(command, withYtDlpOptions(command, args), {
     windowsHide: true,
     ...options,
     shell: false,

@@ -4,7 +4,9 @@ import { resolveFontPath } from '../src/config.js';
 import {
   ensureToolExecutables,
   runProcess,
+  updateYtDlp,
   validateCaptionFont,
+  withYtDlpOptions,
 } from '../src/process.js';
 
 test('resolveFontPath selects an installed bold font for each platform', () => {
@@ -141,4 +143,31 @@ test('runProcess enforces output limits', async () => {
     }),
     /output limit/,
   );
+});
+
+test('withYtDlpOptions adds PO-token and cookie options only to yt-dlp calls', () => {
+  const opts = { ytDlpPath: '/bot/yt-dlp', cookies: 'c.txt', potReady: false };
+  assert.deepEqual(withYtDlpOptions('/bot/yt-dlp', ['--', 'u'], opts), ['--cookies', 'c.txt', '--', 'u']);
+  assert.deepEqual(withYtDlpOptions('/bot/ffmpeg', ['-i'], { ...opts, potReady: true }), ['-i']);
+  assert.deepEqual(withYtDlpOptions('/bot/yt-dlp', ['x'], { ...opts, cookies: '' }), ['x']);
+  const withPot = withYtDlpOptions('/bot/yt-dlp', ['x'], { ...opts, cookies: '', potReady: true });
+  assert.equal(withPot[0], '--plugin-dirs');
+  assert.match(withPot[3], /^youtubepot-bgutilscript:server_home=.*server$/);
+  assert.equal(withPot.at(-1), 'x');
+});
+
+test('updateYtDlp updates a local binary and survives failures', async () => {
+  const calls = [];
+  const logs = [];
+  await updateYtDlp('yt-dlp', { run: async (...a) => calls.push(a) });
+  assert.equal(calls.length, 0);
+  await updateYtDlp('/bot/yt-dlp', {
+    run: async (...a) => {
+      calls.push(a);
+      throw new Error('offline\ndetails');
+    },
+    log: (m) => logs.push(m),
+  });
+  assert.deepEqual(calls[0].slice(0, 2), ['/bot/yt-dlp', ['--update-to', 'nightly']]);
+  assert.match(logs[0], /offline$/);
 });

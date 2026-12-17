@@ -23,7 +23,21 @@ missing font instead of letting FFmpeg silently substitute a regular font.
 Tool discovery uses `yt-dlp.exe` on Windows and `yt-dlp` on Linux;
 `YTDLP_PATH` can override either location. When a local Linux media tool was
 uploaded without executable permission, startup repairs that permission before
-validating the tool.
+validating the tool. A local yt-dlp in `.tools/bin` updates itself to the
+nightly channel at every startup; a failed update is logged and ignored.
+
+YouTube blocks anonymous downloads from many datacenter IPs (including
+PebbleHost) with "Sign in to confirm you're not a bot". Without any account,
+the bot does two things about it. At startup it installs the
+[bgutil PO-token provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider)
+into `.tools/bgutil` and `.tools/yt-dlp-plugins` in the background (about 200 MB,
+needs `tar` and npm; a failure is logged and the bot keeps running), and every
+yt-dlp call uses it once it is ready. When YouTube still refuses, music
+searches and queued tracks fall back to the best SoundCloud match for the same
+title; direct YouTube links cannot fall back. If that is not enough, export a Netscape-format `cookies.txt` for youtube.com from a browser signed in
+to a throwaway Google account, upload it as `.data/youtube-cookies.txt`, and set
+`YTDLP_COOKIES=.data/youtube-cookies.txt` in `.env`. Every yt-dlp call then uses
+it. Don't use your main account: YouTube may restrict accounts used this way.
 
 Put the bot token in `.env`. To enable LLM chat, also add an OpenRouter API key
 as `OPENROUTER_API_KEY`; the bot talks to the OpenRouter API

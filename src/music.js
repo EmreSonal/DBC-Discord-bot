@@ -319,11 +319,15 @@ export class MusicManager {
       );
     }
 
-    const resolved = await this.resolve(query, {
-      source,
-      ytDlpPath: this.ytDlpPath,
-      run: this.run,
-      signal,
+    const resolveFrom = (from) =>
+      this.resolve(query, { source: from, ytDlpPath: this.ytDlpPath, run: this.run, signal });
+    // A YouTube URL has no searchable title, so only search terms fall back.
+    const resolved = await resolveFrom(source).catch((error) => {
+      if (source !== 'youtube' || !isBotCheck(error) || /^https?:\/\//i.test(query?.trim() ?? '')) {
+        throw error;
+      }
+      requireActiveRequest(signal);
+      return resolveFrom('soundcloud');
     });
     requireActiveRequest(signal);
     const activeSession = this.sessions.get(guild.id);
@@ -512,7 +516,9 @@ export class MusicManager {
     try {
       const prepared =
         track.source === 'youtube'
-          ? await this.#prepareYouTube(track, token)
+          ? await this.#prepareYouTube(track, token).catch((error) =>
+              this.#soundCloudFallback(session, track, token, error),
+            )
           : await this.#prepareSoundCloud(session, track, token);
 
       if (
@@ -553,6 +559,24 @@ export class MusicManager {
       await lease.release();
       throw error;
     }
+  }
+
+  // YouTube refuses some hosts with a bot check; play SoundCloud's best match
+  // for the same title instead of skipping the track.
+  async #soundCloudFallback(session, track, token, error) {
+    if (!isBotCheck(error)) throw error;
+    const [match] = await this.resolve(track.title, {
+      source: 'soundcloud',
+      ytDlpPath: this.ytDlpPath,
+      run: this.run,
+    });
+    track.textChannel
+      ?.send({
+        content: `YouTube blocked **${safeTitle(track.title)}**, so I'm playing **${safeTitle(match.title)}** from SoundCloud instead.`,
+        allowedMentions: { parse: [] },
+      })
+      .catch(() => {});
+    return this.#prepareSoundCloud(session, match, token);
   }
 
   async #prepareSoundCloud(session, track, token) {
@@ -806,6 +830,11 @@ export function playbackFailureReason(error) {
   };
   if (error instanceof MusicError && known[error.code]) return known[error.code];
   return classifyProviderFailure(error).reason;
+}
+
+function isBotCheck(error) {
+  const code = error instanceof MusicError ? error.code : classifyProviderFailure(error).code;
+  return code === 'AUTH_REQUIRED';
 }
 
 function providerRequestError(error, source, action) {

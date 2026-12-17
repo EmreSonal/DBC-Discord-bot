@@ -60,7 +60,8 @@ import {
 } from './openrouter.js';
 import { PrefixStore } from './prefix.js';
 import { handlePollInteraction, PollError } from './poll.js';
-import { ensureToolExecutables, validateTools } from './process.js';
+import { installPotProvider } from './pot-provider.js';
+import { ensureToolExecutables, updateYtDlp, validateTools } from './process.js';
 import {
   handleSpeechBubbleInteraction,
   handleSpeechBubbleMessage,
@@ -1154,6 +1155,13 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 
 try {
   await ensureToolExecutables(paths);
+  await updateYtDlp(paths.ytDlp);
+  // Background: the first install takes a minute and YouTube works without it.
+  installPotProvider().then(
+    (installed) => installed && console.log('YouTube PO-token provider installed.'),
+    (error) =>
+      console.warn(`YouTube PO-token provider install failed: ${error.message.split('\n', 1)[0]}`),
+  );
   const versions = await validateTools(paths);
   await Promise.all([
     music.init(),

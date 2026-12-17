@@ -694,3 +694,75 @@ test('reports FFmpeg failure when player Idle arrives before process close', asy
   assert.equal(manager.getQueue('guild').current, null);
   await manager.shutdown();
 });
+
+function soundCloudManager({ cache = fakeCache(), resolve }) {
+  const voice = fakeVoice();
+  const spawned = [];
+  const manager = new MusicManager({
+    cache,
+    voice,
+    resolve,
+    resolveSoundCloud: async (track) => ({ url: `https://media.soundcloud.com/${track.id}`, headers: '' }),
+    spawn: (command, args) => {
+      spawned.push(args);
+      return Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        exitCode: null,
+      });
+    },
+  });
+  return { manager, voice, spawned };
+}
+const botCheck = () =>
+  new MusicError('AUTH_REQUIRED', 'Could not resolve YouTube media: bot verification.');
+
+test('falls back to SoundCloud search when YouTube search hits the bot check', async () => {
+  const calls = [];
+  const { manager, spawned } = soundCloudManager({
+    resolve: async (query, { source }) => {
+      calls.push([query, source]);
+      if (source === 'youtube') throw botCheck();
+      return [metadata('sc', 'soundcloud')];
+    },
+  });
+  const guild = { id: 'guild', voiceAdapterCreator: {} };
+
+  const result = await manager.enqueue({ guild, voiceChannel: { id: 'voice' }, query: 'song' });
+  await tick();
+  assert.deepEqual(calls, [['song', 'youtube'], ['song', 'soundcloud']]);
+  assert.equal(result.added[0].source, 'soundcloud');
+  assert(spawned[0].includes('https://media.soundcloud.com/sc'));
+
+  await assert.rejects(
+    manager.enqueue({ guild, voiceChannel: { id: 'voice' }, query: 'https://youtu.be/x' }),
+    /bot verification/,
+  );
+  await manager.shutdown();
+});
+
+test('plays the SoundCloud match when a queued YouTube download hits the bot check', async () => {
+  const cache = fakeCache();
+  cache.acquire = async () => {
+    throw new Error("ERROR: [youtube] abc: Sign in to confirm you're not a bot");
+  };
+  const sent = [];
+  const { manager, spawned } = soundCloudManager({
+    cache,
+    resolve: async (query, { source }) =>
+      source === 'youtube' ? [metadata('abc')] : [metadata('sc', 'soundcloud')],
+  });
+
+  await manager.enqueue({
+    guild: { id: 'guild', voiceAdapterCreator: {} },
+    voiceChannel: { id: 'voice' },
+    textChannel: { send: async (message) => sent.push(message) },
+    query: 'song',
+  });
+  await tick();
+  await tick();
+  assert.equal(manager.getQueue('guild').current.id, 'abc');
+  assert(spawned[0].includes('https://media.soundcloud.com/sc'));
+  assert.match(sent[0].content, /from SoundCloud instead/);
+  await manager.shutdown();
+});

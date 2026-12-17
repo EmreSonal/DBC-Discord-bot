@@ -68,5 +68,8 @@ export const paths = {
   ffmpeg: resolveToolPath('ffmpeg', process.env.FFMPEG_PATH),
   ffprobe: resolveToolPath('ffprobe', process.env.FFPROBE_PATH),
   font: resolveFontPath(process.env.FONT_PATH),
+  // bgutil PO-token provider, installed at startup by pot-provider.js.
+  potServer: fileURLToPath(new URL('../.tools/bgutil/server', import.meta.url)),
+  potPlugins: fileURLToPath(new URL('../.tools/yt-dlp-plugins', import.meta.url)),
   root,
 };
