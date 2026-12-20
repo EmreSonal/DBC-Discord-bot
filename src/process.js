@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
-import { constants, existsSync } from 'node:fs';
+import { constants, existsSync, readdirSync } from 'node:fs';
 import { access, chmod } from 'node:fs/promises';
+import { join } from 'node:path';
 import { paths } from './config.js';
 
 const isFilePath = (command) => command.includes('/') || command.includes('\\');
@@ -193,7 +194,13 @@ export async function validateTools(paths) {
     runProcess(paths.ffprobe, ['-version'], { timeoutMs: 10_000 }),
     runProcess(paths.ffmpeg, ['-hide_banner', '-filters'], { timeoutMs: 10_000 }),
     validateCaptionFont(paths.font),
-  ]);
+  ]).catch((error) => {
+    if (error?.code !== 'ENOENT') throw error;
+    // A bare "spawn yt-dlp ENOENT" hides where the bundled tools were expected.
+    const bin = join(paths.root, '.tools', 'bin');
+    const found = existsSync(bin) ? readdirSync(bin).join(', ') || 'nothing' : 'no such folder';
+    throw new Error(`${error.message}. Expected media tools in ${bin} (found: ${found}).`);
+  });
 
   for (const name of ['drawtext', 'palettegen', 'paletteuse']) {
     if (!filters.stdout.includes(name)) throw new Error(`FFmpeg is missing the ${name} filter.`);
